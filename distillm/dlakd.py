@@ -1,0 +1,224 @@
+"""Standalone DLA-KD: forward KL plus centered teacher attribution geometry.
+
+No assistant distribution or OT solver is used. Only the teacher's residual
+updates at supervised positions are retained; the geometry is evaluated in
+chunks without materializing a vocabulary-by-vocabulary cost or DLA matrix.
+"""
+
+from dataclasses import dataclass
+import math
+
+import torch
+import torch.nn.functional as F
+
+
+@dataclass
+class DLAFeatures:
+    # Components in residual-stream order, each [N, d], N = supervised tokens.
+    components: tuple
+    final_residual: torch.Tensor
+    norm_weight: torch.Tensor
+    norm_eps: float
+    layer_norm: bool
+    unembedding: torch.Tensor  # [V, d], teacher LM head (not input embeddings)
+
+    def normalized_chunk(self, start, end, dtype):
+        """Return B^T [chunk, R, d] with the final norm statistics frozen."""
+        residual = self.final_residual[start:end].to(dtype)
+        components = torch.stack(
+            [component[start:end].to(dtype) for component in self.components], dim=1
+        )
+        if self.layer_norm:
+            residual = residual - residual.mean(dim=-1, keepdim=True)
+            components = components - components.mean(dim=-1, keepdim=True)
+        scale = (residual.square().mean(dim=-1) + self.norm_eps).rsqrt()
+        return components * scale[:, None, None] * self.norm_weight.to(dtype)
+
+
+def _hidden_tensor(value):
+    # Attention implementations return a tuple; MLPs return a tensor.
+    return value[0] if isinstance(value, (tuple, list)) else value
+
+
+@torch.no_grad()
+def teacher_forward_with_dla(teacher, model_batch, labels):
+    """Collect exact additive updates for supported pre-norm decoder architectures.
+
+    GPT-2 uses LayerNorm; the listed Llama-style decoders use RMSNorm. The input
+    of the first block includes positional embeddings where applicable. Hooks
+    run only for this forward and are removed even if it raises an exception.
+    """
+    model_type = teacher.config.model_type
+    if model_type == "gpt2":
+        if getattr(teacher.config, "add_cross_attention", False):
+            raise NotImplementedError("DLA-KD does not support GPT-2 cross-attention")
+        blocks = teacher.transformer.h
+        norm = teacher.transformer.ln_f
+        attention_name = "attn"
+        layer_norm = True
+        norm_eps = norm.eps
+    elif model_type in {"llama", "qwen2", "qwen3", "mistral"}:
+        blocks = teacher.model.layers
+        norm = teacher.model.norm
+        attention_name = "self_attn"
+        layer_norm = False
+        norm_eps = norm.variance_epsilon
+    else:
+        raise NotImplementedError(
+            f"DLA-KD does not have a verified additive residual decomposition for {model_type!r}"
+        )
+
+    head = teacher.get_output_embeddings()
+    if not isinstance(head, torch.nn.Linear):
+        raise NotImplementedError("DLA-KD requires a linear teacher LM head")
+    if getattr(teacher.config, "final_logit_softcapping", None):
+        raise NotImplementedError("DLA-KD does not support nonlinear final logit soft-capping")
+
+    positions = labels.reshape(-1).ne(-100).nonzero(as_tuple=True)[0]
+    components = [None] * (2 * len(blocks) + 1)
+    final_residual = None
+    handles = []
+
+    def select(value):
+        value = _hidden_tensor(value)
+        if value.shape[:2] != labels.shape:
+            raise ValueError("DLA-KD expects [batch, sequence, hidden] teacher activations")
+        return value.detach().reshape(-1, value.shape[-1]).index_select(0, positions)
+
+    def pre_hidden(args, kwargs):
+        return args[0] if args else kwargs["hidden_states"]
+
+    def initial_hook(module, args, kwargs):
+        components[0] = select(pre_hidden(args, kwargs))
+
+    def component_hook(index):
+        def hook(module, args, output):
+            components[index] = select(output)
+        return hook
+
+    def final_hook(module, args, kwargs):
+        nonlocal final_residual
+        final_residual = select(pre_hidden(args, kwargs))
+
+    teacher.eval()
+    try:
+        handles.append(blocks[0].register_forward_pre_hook(initial_hook, with_kwargs=True))
+        for i, block in enumerate(blocks):
+            handles.append(getattr(block, attention_name).register_forward_hook(component_hook(2 * i + 1)))
+            handles.append(block.mlp.register_forward_hook(component_hook(2 * i + 2)))
+        handles.append(norm.register_forward_pre_hook(final_hook, with_kwargs=True))
+        logits = teacher(**model_batch, use_cache=False).logits
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    if final_residual is None or any(component is None for component in components):
+        raise RuntimeError("DLA-KD did not capture every residual component")
+    return logits, DLAFeatures(
+        tuple(components), final_residual, norm.weight.detach(), float(norm_eps),
+        layer_norm, head.weight.detach(),
+    )
+
+
+class _DLAKDLoss(torch.autograd.Function):
+    """Exact first-order gradient, with chunk-local FP32 geometry intermediates.
+
+    For v=(q-p)W and A=B P represented as A^T=[R,d], geo=||A^T v||²/S.
+    Its probability gradient is 2 W A A^T v/S. Apply the softmax Jacobian to
+    obtain the logit gradient, and add q-p from KL. Saving only this compact
+    supervised-position gradient avoids retaining FP32 residual matrices or
+    a separate softmax/geometry autograd graph for every position chunk.
+    """
+
+    @staticmethod
+    def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature):
+        dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
+        n = positions.numel()
+        vocab = logits.shape[-1]
+        ctx.shape = logits.shape
+        ctx.logit_dtype = logits.dtype
+        ctx.chunk_size = chunk_size
+        flat_logits = logits.reshape(-1, vocab)
+        flat_teacher = teacher_logits.detach().reshape(-1, vocab)
+        gradient = torch.empty((n, vocab), dtype=dtype, device=logits.device)
+        fkl = torch.zeros((), dtype=dtype, device=logits.device)
+        geo = torch.zeros_like(fkl)
+
+        # A surrounding mixed-precision training context must not downcast
+        # the probability-space projections or the loss/gradient reductions.
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            if beta and n:
+                if features.final_residual.shape[0] != n or any(
+                    component.shape != features.final_residual.shape for component in features.components
+                ):
+                    raise ValueError("DLA features must match the supervised token positions")
+                weight = features.unembedding.to(dtype)
+                mean_weight_sq = torch.linalg.vector_norm(weight).square() / vocab
+            for start in range(0, n, chunk_size):
+                end = min(start + chunk_size, n)
+                idx = positions[start:end]
+                log_q = F.log_softmax(flat_logits.index_select(0, idx).to(dtype) / temperature, dim=-1)
+                log_p = F.log_softmax(flat_teacher.index_select(0, idx).to(dtype), dim=-1)
+                p, q = log_p.exp(), log_q.exp()
+                # True KL (rather than cross entropy); 0 log(0/q) is zero.
+                fkl += torch.where(p > 0, p * (log_p - log_q), 0.0).sum()
+                delta = q - p
+                grad = delta
+                if beta:
+                    # Center along the residual-component axis, independently
+                    # for every supervised context. No VxR or VxV tensor.
+                    a = features.normalized_chunk(start, end, dtype)
+                    a = a - a.mean(dim=1, keepdim=True)
+                    scale = ((a.square().sum(dim=(1, 2)) + eps) * mean_weight_sq)
+                    scale = scale.clamp_min(torch.finfo(dtype).tiny)
+                    v = delta @ weight
+                    g = torch.bmm(a, v.unsqueeze(-1)).squeeze(-1)
+                    geo += (g.square().sum(dim=-1) / scale).sum()
+                    grad_v = 2.0 * torch.bmm(g.unsqueeze(1), a).squeeze(1) / scale[:, None]
+                    grad_q = grad_v @ weight.T
+                    grad = grad + beta * q * (grad_q - (q * grad_q).sum(dim=-1, keepdim=True))
+                gradient[start:end] = grad / (max(n, 1) * temperature)
+
+        fkl = fkl / max(n, 1)
+        geo = geo / max(n, 1)
+        ctx.save_for_backward(positions, gradient)
+        ctx.mark_non_differentiable(fkl, geo)
+        return fkl + beta * geo, fkl, geo
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output, grad_fkl, grad_geo):
+        positions, gradient = ctx.saved_tensors
+        result = torch.zeros(ctx.shape, dtype=ctx.logit_dtype, device=gradient.device)
+        flat = result.view(-1, ctx.shape[-1])
+        # Apply upstream/AMP scaling before casting to the student's dtype.
+        for start in range(0, positions.numel(), ctx.chunk_size):
+            end = min(start + ctx.chunk_size, positions.numel())
+            flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
+        return result, None, None, None, None, None, None, None
+
+
+def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
+          chunk_size=128, student_temp=1.0, return_components=False):
+    """Mean FKL(p,q) + beta * normalized centered DLA-MMD(p,q).
+
+    ``features`` must be collected in the order of non-ignored labels. Beta=0
+    is pure FKL and does not require attribution hooks. The optional component
+    values are detached logging scalars; only the combined loss is differentiable.
+    """
+    if logits.shape != teacher_logits.shape or logits.shape[:-1] != labels.shape:
+        raise ValueError("DLA-KD requires aligned logits, labels, and a shared token vocabulary")
+    if not math.isfinite(beta) or beta < 0 or not math.isfinite(eps) or eps <= 0 or chunk_size <= 0:
+        raise ValueError("DLA-KD requires finite beta >= 0, eps > 0, and chunk_size > 0")
+    if not math.isfinite(student_temp) or student_temp <= 0:
+        raise ValueError("student_temp must be finite and positive")
+    if beta:
+        if features is None:
+            raise ValueError("DLA features are required when beta > 0")
+        if features.unembedding.shape != (logits.shape[-1], features.final_residual.shape[-1]):
+            raise ValueError("DLA unembedding shape does not match teacher logits and hidden size")
+    total, fkl, geo = _DLAKDLoss.apply(
+        logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp
+    )
+    return (total, fkl, geo) if return_components else total

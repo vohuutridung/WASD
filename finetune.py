@@ -39,6 +39,7 @@ from utils import get_tokenizer, get_model
 from distillm import forward_kl, reverse_kl, js_distance, tv_distance, ab_div, AKL, alphanet, bdkd
 from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
+from distillm.dlakd import dlakd, teacher_forward_with_dla
 
 from rouge_metric import compute_metrics
 
@@ -257,7 +258,28 @@ def get_sparse_cost_kernel(args, model, teacher_model, device):
     return mat_K, mat_Kt
 
 
-def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None):
+def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None, loss_details=None):
+    if "dlakd" in args.type:
+        if args.model_parallel:
+            raise NotImplementedError
+        labels = no_model_batch["label"]
+        with torch.no_grad():
+            teacher_model.eval()
+            if args.dla_geo_weight > 0:
+                teacher_logits, features = teacher_forward_with_dla(teacher_model, model_batch, labels)
+            else:
+                teacher_logits = teacher_model(**model_batch, use_cache=False).logits
+                features = None
+        loss, fkl, geo = dlakd(
+            logits, teacher_logits, labels, features,
+            beta=args.dla_geo_weight, eps=args.dla_eps,
+            chunk_size=args.dla_chunk_size, student_temp=args.student_temp,
+            return_components=True,
+        )
+        if loss_details is not None:
+            loss_details.update(dla_fkl=fkl, dla_geo=geo)
+        return loss
+
     with torch.no_grad():
         teacher_model.eval()
         teacher_outputs = teacher_model(**model_batch, use_cache=False)
@@ -326,6 +348,9 @@ def get_teacher_lm_loss(args, tokenizer, model, teacher_model, model_batch):
 
 def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, optimizer: AdamW, lr_scheduler, dataset, device, teacher_model=None):
     print_rank("Start Fine-tuning")
+    use_dlakd = "dlakd" in args.type
+    if use_dlakd and teacher_model is None:
+        raise ValueError("DLA-KD requires --teacher-model-path")
 
     # print_inspect(model, '*')
     if args.model_parallel:
@@ -348,6 +373,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     step, global_step = 1, 1
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
+    total_dla_fkl, total_dla_geo = 0.0, 0.0
 
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
     # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
@@ -356,7 +382,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     total_res = []
 
-    if args.amid_div_name in ['wass', 'sink']:
+    if not use_dlakd and args.amid_div_name in ['wass', 'sink']:
         mat_K, mat_Kt = get_sparse_cost_kernel(args, model, teacher_model, device)
     else:
         mat_K, mat_Kt = None, None
@@ -425,11 +451,16 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             logits = outputs.logits
             if args.model_parallel:
                 raise NotImplementedError
+            elif use_dlakd:
+                # Like the DLA loss, use a safe mean for all-ignored batches.
+                labels = no_model_batch["label"].view(-1)
+                lm_loss = F.cross_entropy(logits.float().view(-1, logits.shape[-1]), labels, reduction="sum") / labels.ne(-100).sum().clamp_min(1)
             else:
                 lm_loss = loss_func(logits.float().view(-1, logits.shape[-1]), no_model_batch["label"].view(-1))
 
+            loss_details = {} if use_dlakd else None
             if teacher_model is not None:
-                distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=mat_K, mat_Kt=mat_Kt)
+                distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=mat_K, mat_Kt=mat_Kt, loss_details=loss_details)
                 loss = (1 - args.kd_ratio) * lm_loss + args.kd_ratio * distil_loss
             else:
                 loss = lm_loss
@@ -449,6 +480,12 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 dist.all_reduce(distil_loss, dist.ReduceOp.SUM, group=dp_group)
                 global_distil_loss = distil_loss.item() / dp_world_size
                 total_distil_loss += global_distil_loss
+            if use_dlakd:
+                details = torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]])
+                dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
+                dla_fkl, dla_geo = (details / dp_world_size).tolist()
+                total_dla_fkl += dla_fkl
+                total_dla_geo += dla_geo
 
             torch.cuda.synchronize()
             elapsed_time = time.time() - st_time
@@ -480,12 +517,19 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
             if global_step % args.log_interval == 0 and step % args.gradient_accumulation_steps == 0:
                 log_str = get_log(total_loss / (args.log_interval * args.gradient_accumulation_steps), total_distil_loss / (args.log_interval * args.gradient_accumulation_steps), total_time / (args.log_interval))
+                if use_dlakd:
+                    denom = args.log_interval * args.gradient_accumulation_steps
+                    log_str += " | dla_fkl: {:.6g} | dla_geo: {:.6g} | dla_weighted_geo: {:.6g}".format(
+                        total_dla_fkl / denom, total_dla_geo / denom,
+                        args.dla_geo_weight * total_dla_geo / denom,
+                    )
                 print_rank("*" * 100)
                 print_rank(log_str)
                 print_rank(args.save)
                 print_rank("*" * 100)
                 save_rank(log_str, os.path.join(args.save, "log.txt"))
                 total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
+                total_dla_fkl, total_dla_geo = 0.0, 0.0
 
             # Checkpointing
             if args.save and args.save_interval and global_step % args.save_interval == 0 and step % args.gradient_accumulation_steps == 0:

@@ -155,6 +155,72 @@ Extra arguments are appended as the last (quoted) argument of the script, e.g. t
 bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ./ 2012 1 -5 0.5 32 0.0001 abl_wass "--amid-div-name wass"
 ```
 
+## Standalone DLA-KD (experimental)
+
+The `dlakd` branch also provides an independent distillation objective, without
+AMiD, Sinkhorn iterations, or a static token-cost matrix. At each supervised
+next-token position, let `p` and `q` be the teacher and student softmax
+distributions. `B` contains the teacher's embedding/initial residual,
+attention updates, and MLP updates after applying the frozen final normalization
+statistics. `W` is the teacher LM head and `P = I - 11ᵀ/R` centers the `R`
+component axis. The objective is
+
+```
+FKL(p, q) + beta_geo * ||P Bᵀ Wᵀ (p - q)||² / S
+S = (||B P||_F² + eps) * (||W||_F² / V)
+```
+
+The implementation in `distillm/dlakd.py` collects only positions with
+`label != -100` and performs the factorized projections in FP32 chunks. Its
+custom backward uses the analytic first-order gradient of the actual scalar
+objective; the frozen teacher and its hooks are not part of the backward graph.
+It requires identical token IDs/vocabulary between teacher and student, not
+identical depth or hidden size. Teacher residual extraction supports GPT-2
+(LayerNorm) and Llama, Qwen2/Qwen3, and Mistral-style dense pre-norm decoders
+(RMSNorm); other architectures fail explicitly. There is no inference overhead.
+
+### Pilot experiment without AMiD, pretraining data, or on-policy rollouts
+
+Use the same original student checkpoint and teacher checkpoint as the WASD
+`nolm` comparison. The launcher accepts
+`BASE_PATH MASTER_PORT GPU_NUM BETA_GEO BATCH_SIZE LR SAVE_NAME [extra flags...]`:
+
+```bash
+# Standalone DLA-KD: beta_geo=1 (initial value, not tuned)
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 1 8 0.0001 pilot
+
+# Matched pure FKL baseline, with no DLA hooks
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2013 1 0 8 0.0001 fkl
+
+# Sweep geometric weight / reduce temporary geometry memory
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 100 8 0.0001 beta100 --dla-chunk-size 64
+```
+
+`--type dlakd` selects the standalone objective. `--dla-geo-weight` defaults to
+1, `--dla-eps` to `1e-8`, and `--dla-chunk-size` to 128. The default student
+temperature is 1, matching the mathematical objective. For an apples-to-apples
+comparison with the existing WASD script (which defaults to student temperature
+2), explicitly use `--student-temp 2` for both methods. Geometry weight still
+needs validation: the normalization can make its magnitude substantially smaller
+than KL. Logs include `dla_fkl`, `dla_geo`, and `dla_weighted_geo`. The reported
+FKL is the true KL, unlike the legacy `forward_kl` implementation, which reports
+cross-entropy (the difference is the teacher's entropy, constant for the same
+batch and teacher).
+
+Optionally, `train_0.1B_1.5B.sh` (without `_nolm`) uses the repository's original
+main training setup with student rollouts and OpenWebText auxiliary LM loss,
+selecting `--type adaptive-dlakd` instead of AMiD. Batch size 8 is deliberately
+conservative because storing residual updates at supervised positions still has
+a memory cost. Chunking limits FP32 intermediates, not the stored teacher
+components or vocabulary-sized student gradients. Actual training speed and
+peak GPU memory must be measured on the target machine.
+
+Run the CPU math, mask, gradient, and tiny-model checks with:
+
+```bash
+python tools/test_dlakd.py
+```
+
 ## Evaluation
 
 Our evaluation scripts are directly adapted from [AMiD](https://github.com/aailab-kaist/AMiD) and [MiniLLM](https://github.com/microsoft/LMOps/tree/main/minillm).
