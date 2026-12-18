@@ -1,50 +1,53 @@
-import os
-import re
-import numpy as np
+"""Aggregate ROUGE-L over the selected evaluation seeds."""
 import argparse
+from pathlib import Path
+import re
+import statistics
 
-parser = argparse.ArgumentParser(description='parse result')
-parser.add_argument('--model', type=str)
-parser.add_argument('--method', type=str)
-args = parser.parse_args()
+DEFAULT_SEEDS = [10, 20, 30, 40, 50]
+METRICS = ["dolly-512", "self_inst-512", "vicuna-512", "sinst_11_-512", "uinst_11_-512"]
+ROUGE_PATTERN = re.compile(r"'rougeL'\s*:\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
 
-model = args.model
-method = args.method
-method_split = method.split("/")
-name = ""
-name_log = ""
-for idx in range(len(method_split)):
-    if idx == len(method_split) - 1:
-        name = f"{name[:-1]}/{method_split[-1]}"
-        name_log = f"{name_log[:-1]}#{method_split[-1]}"
-    else:
-        name += f"{method_split[idx]}_"
-        name_log += f"{method_split[idx]}_"
 
-metric_list = ["dolly-512", "self_inst-512", "vicuna-512", "sinst_11_-512", "uinst_11_-512"]
-seed_list = [10, 20, 30, 40, 50]
+def main():
+    parser = argparse.ArgumentParser(description="Aggregate benchmark ROUGE-L")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--method", required=True)
+    parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS,
+                        help="evaluation seeds to aggregate (default: 10 20 30 40 50)")
+    args = parser.parse_args()
+    if any(s <= 0 for s in args.seeds) or len(set(args.seeds)) != len(args.seeds):
+        parser.error("--seeds must contain distinct positive integers")
 
-output_path = os.path.join("./results", model, "eval_main", "_summary")
-if not os.path.exists(output_path):
-    os.makedirs(output_path, exist_ok=True)
+    # Match the save path in arguments.py for --type eval_main.
+    parts = args.method.strip("/").split("/")
+    prefix = "_".join(parts[:-1])
+    name = f"{prefix}/{parts[-1]}" if prefix else parts[-1]
+    name_log = f"{prefix}#{parts[-1]}" if prefix else parts[-1]
+    if args.seeds != DEFAULT_SEEDS:
+        # Do not overwrite the canonical five-seed paper summary with a pilot.
+        name_log += "_seeds" + "-".join(map(str, args.seeds))
+    root = Path("results") / args.model / "eval_main"
+    lines = []
+    print(f"{name} | seeds: {args.seeds}")
+    for metric in METRICS:
+        scores = []
+        for seed in args.seeds:
+            log_path = root / metric / name / str(seed) / "log.txt"
+            if not log_path.is_file():
+                raise SystemExit(f"Missing evaluation log: {log_path}")
+            matches = ROUGE_PATTERN.findall(log_path.read_text(encoding="utf-8"))
+            if not matches:
+                raise SystemExit(f"No ROUGE-L result found in {log_path}")
+            scores.append(float(matches[-1]))
+        lines.append(f"{metric:<15} | {statistics.mean(scores):.2f} ({statistics.pstdev(scores):.2f}) | {scores}")
 
-print (name)
+    output = root / "_summary" / f"{name_log}.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    print(f"Saved summary: {output}")
 
-if os.path.exists(os.path.join("./results", model, "eval_main", metric_list[-1], name, str(seed_list[-1]), "log.txt")):
-    f = open(os.path.join(output_path, f"{name_log}.txt"), "w", encoding="utf-8")
-    for metric in metric_list:
-        res = []
-        for seed in seed_list:
-            log_path = os.path.join("./results", model, "eval_main", metric, name, str(seed), "log.txt")
-            with open(log_path, "r", encoding="utf-8") as _f:
-                for line in _f:
-                    m = re.search(r"'rougeL'\s*:\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", line)
-                    if m:
-                        rougeL = float(m.group(1))
-            res.append(rougeL)
-        log = f"{metric:<15} | {np.mean(res):.2f} ({np.std(res):.2f}) | {res}\n"
-        print (log)
-        f.write(log)
-    f.close()
-else:
-    print ("Not yet")
+
+if __name__ == "__main__":
+    main()

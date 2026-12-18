@@ -231,7 +231,29 @@ Run the evaluation from the repository root with either a checkpoint directory (
 bash ./scripts/gpt2/eval/run_eval.sh ${CKPT_OR_RUN} ${MASTER_PORT}
 ```
 
-This evaluates the five benchmarks (Dolly, Self-Instruct, Vicuna, Super NI, UnNI) with five seeds, writes the outputs to `results/gpt2/eval_main/`, and prints the mean and standard deviation of ROUGE-L over the seeds.
+By default this evaluates the five benchmarks (Dolly, Self-Instruct, Vicuna,
+Super NI, UnNI) with five seeds (`10 20 30 40 50`) on one GPU per evaluation.
+It writes the outputs to `results/gpt2/eval_main/` and summarizes the mean and
+standard deviation of ROUGE-L over the selected seeds. Use multiple GPUs to
+distribute examples within each benchmark/seed, or reduce the seed count for
+a quick pilot:
+
+```bash
+# Positional: checkpoint, master port, GPU count, seed count
+bash ./scripts/gpt2/eval/run_eval.sh "${CKPT_OR_RUN}" 29500 2 3
+
+# Equivalent named options; seeds 10, 20, 30 (15 evaluations total)
+bash ./scripts/gpt2/eval/run_eval.sh "${CKPT_OR_RUN}" --gpu-num 2 --num-seeds 3
+
+# Explicit seed list (10 evaluations total)
+bash ./scripts/gpt2/eval/run_eval.sh "${CKPT_OR_RUN}" --gpu-num 2 --seeds 10,30
+```
+
+`--num-seeds` accepts 1–5 and takes the first N standard seeds. The default
+evaluation batch size is 16 per GPU. Nonstandard seed selections use a summary
+filename suffixed with `_seeds10-20-30` (for example), leaving the canonical
+five-seed summary untouched. As generation uses rank-dependent RNG, keep the
+GPU count fixed when comparing sampled results across methods.
 
 
 ## Acknowledgements

@@ -104,9 +104,11 @@ def run_model(args, tokenizer, model, dataset: PromptDataset, epoch, device):
             all_response_ids.append(response_ids)
 
     all_lm_losses = torch.cat(all_lm_losses)
-    mean_lm_loss = all_lm_losses.mean()
-    dist.all_reduce(mean_lm_loss, dist.ReduceOp.SUM, group=dp_group)
-    mean_lm_loss = mean_lm_loss.item() / dp_world_size
+    # DistributedSampler pads the final ranks when the dataset size is not
+    # divisible by world size. Interleave rank shards and trim the padded
+    # examples, just as for the gathered predictions below.
+    all_lm_losses = all_gather(all_lm_losses, dim=1, group=dp_group, world_size=dp_world_size, op="stack")
+    mean_lm_loss = all_lm_losses.reshape(-1)[:len(dataset)].mean().item()
         
     all_query_ids = torch.cat(all_query_ids)
     all_query_ids = all_gather(all_query_ids, dim=1, group=dp_group, world_size=dp_world_size, op="stack")
@@ -127,6 +129,10 @@ def run_model(args, tokenizer, model, dataset: PromptDataset, epoch, device):
 def evaluate_main(args, tokenizer, model, dataset: PromptDataset, split, epoch, device):
         
     lm_loss, query_ids, response_ids = run_model(args, tokenizer, model, dataset, epoch, device)
+    # Every rank has the complete, ordered predictions after all_gather.
+    # Only rank zero should decode, score and write the shared result files.
+    if dist.get_rank() != 0:
+        return
     query_strs = tokenizer.batch_decode(query_ids, skip_special_tokens=True)
     response_strs = tokenizer.batch_decode(response_ids, skip_special_tokens=True)
     
