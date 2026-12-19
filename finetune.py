@@ -40,6 +40,7 @@ from distillm import forward_kl, reverse_kl, js_distance, tv_distance, ab_div, A
 from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
 from distillm.dlakd import dlakd, teacher_forward_with_dla
+from distillm.dla_metrics import DLAWindow
 
 from rouge_metric import compute_metrics
 
@@ -270,14 +271,16 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
             else:
                 teacher_logits = teacher_model(**model_batch, use_cache=False).logits
                 features = None
-        loss, fkl, geo = dlakd(
+        result = dlakd(
             logits, teacher_logits, labels, features,
             beta=args.dla_geo_weight, eps=args.dla_eps,
             chunk_size=args.dla_chunk_size, student_temp=args.student_temp,
+            return_grad_stats=loss_details is not None,
             return_components=True,
         )
+        loss, fkl, geo = result[:3]
         if loss_details is not None:
-            loss_details.update(dla_fkl=fkl, dla_geo=geo)
+            loss_details.update(dla_fkl=fkl, dla_geo=geo, grad_stats=result[3])
         return loss
 
     with torch.no_grad():
@@ -373,7 +376,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     step, global_step = 1, 1
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
-    total_dla_fkl, total_dla_geo = 0.0, 0.0
+    dla_window = DLAWindow(args.dla_geo_weight) if use_dlakd else None
+    last_dla_info = None
 
     # Record only validations paired with a checkpoint saved in this run.
     # Reset the index to avoid mixing scores from different experiments when
@@ -381,6 +385,32 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     if args.save and dist.get_rank() == 0:
         with open(os.path.join(args.save, "checkpoint_metrics.jsonl"), "w"):
             pass
+        if use_dlakd:
+            with open(os.path.join(args.save, "dla_metrics.jsonl"), "w"):
+                pass
+
+    def flush_dla_window(partial=False):
+        nonlocal dla_window
+        metrics = dla_window.summary()
+        metrics.update(last_dla_info)
+        metrics.update(
+            micro_step_start=last_dla_info["micro_step"] - dla_window.micro_batches + 1,
+            world_size=dp_world_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            student_temp=args.student_temp,
+            kd_ratio=args.kd_ratio,
+            train_loss=total_loss / dla_window.micro_batches,
+            kd_loss=total_distil_loss / dla_window.micro_batches,
+            partial_window=partial,
+        )
+        metrics = {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in metrics.items()}
+        if args.save:
+            save_rank(json.dumps(metrics, allow_nan=False), os.path.join(args.save, "dla_metrics.jsonl"))
+        dla_window = DLAWindow(args.dla_geo_weight)
+        keys = ("dla_fkl", "dla_geo", "dla_weighted_geo", "dla_loss_ratio",
+                "dla_grad_fkl_rms", "dla_grad_geo_rms", "dla_grad_weighted_geo_rms",
+                "dla_grad_ratio", "dla_grad_cosine", "dla_grad_kd_rms")
+        return " | ".join(f"{key}: {metrics[key]:.6g}" if metrics[key] is not None else f"{key}: n/a" for key in keys)
 
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
     # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
@@ -488,11 +518,14 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 global_distil_loss = distil_loss.item() / dp_world_size
                 total_distil_loss += global_distil_loss
             if use_dlakd:
-                details = torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]])
+                # One collective for losses and additive token-level gradient moments.
+                details = torch.cat([torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]]),
+                                     loss_details["grad_stats"]])
                 dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
-                dla_fkl, dla_geo = (details / dp_world_size).tolist()
-                total_dla_fkl += dla_fkl
-                total_dla_geo += dla_geo
+                dla_fkl, dla_geo, *grad_moments = details.tolist()
+                dla_window.add(dla_fkl / dp_world_size, dla_geo / dp_world_size, *grad_moments)
+                last_dla_info = dict(epoch=epoch, global_step=global_step, micro_step=step,
+                                     lr=lr_scheduler.get_last_lr()[0])
 
             torch.cuda.synchronize()
             elapsed_time = time.time() - st_time
@@ -525,18 +558,13 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             if global_step % args.log_interval == 0 and step % args.gradient_accumulation_steps == 0:
                 log_str = get_log(total_loss / (args.log_interval * args.gradient_accumulation_steps), total_distil_loss / (args.log_interval * args.gradient_accumulation_steps), total_time / (args.log_interval))
                 if use_dlakd:
-                    denom = args.log_interval * args.gradient_accumulation_steps
-                    log_str += " | dla_fkl: {:.6g} | dla_geo: {:.6g} | dla_weighted_geo: {:.6g}".format(
-                        total_dla_fkl / denom, total_dla_geo / denom,
-                        args.dla_geo_weight * total_dla_geo / denom,
-                    )
+                    log_str += " | " + flush_dla_window()
                 print_rank("*" * 100)
                 print_rank(log_str)
                 print_rank(args.save)
                 print_rank("*" * 100)
                 save_rank(log_str, os.path.join(args.save, "log.txt"))
                 total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
-                total_dla_fkl, total_dla_geo = 0.0, 0.0
 
             # Checkpointing
             checkpoint_saved = False
@@ -574,6 +602,14 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
             if global_step > args.total_iters:
                 break
+
+    # Do not lose the final short window when total_iters is not a multiple of
+    # log_interval. Also persist diagnostics for incomplete accumulation windows.
+    if use_dlakd and dla_window.micro_batches:
+        log_str = f"train | DLA final window | global iter: {last_dla_info['global_step']} | " + flush_dla_window(partial=True)
+        print_rank(log_str)
+        if args.save:
+            save_rank(log_str, os.path.join(args.save, "log.txt"))
 
     ##### Save #####
     # total_res = np.array(total_res)

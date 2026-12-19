@@ -68,6 +68,35 @@ class DLAKDTests(unittest.TestCase):
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(torch.autograd.grad(actual, self.student)[0], torch.autograd.grad(expected, self.student)[0])
 
+    def test_gradient_statistics_match_separate_autograd(self):
+        n = int(self.mask.sum())
+        for beta, temp in [(2., 1.), (1000., 2.)]:
+            _, fkl, geo = self.dense_reference(self.student, beta, temp)
+            g_fkl = torch.autograd.grad(fkl, self.student, retain_graph=True)[0][self.mask] * n
+            g_geo = torch.autograd.grad(geo, self.student)[0][self.mask] * n
+            expected = torch.stack((g_fkl.new_tensor(n), g_fkl.square().sum(),
+                                    g_geo.square().sum(), (g_fkl * g_geo).sum()))
+            for chunk in [1, 3, 100]:
+                loss, _, _, stats = dla.dlakd(self.student, self.teacher, self.labels, self.features,
+                    beta=beta, chunk_size=chunk, student_temp=temp, return_grad_stats=True)
+                original_loss = dla.dlakd(self.student, self.teacher, self.labels, self.features,
+                    beta=beta, chunk_size=chunk, student_temp=temp)
+                torch.testing.assert_close(stats, expected)
+                self.assertFalse(stats.requires_grad)
+                torch.testing.assert_close(loss, original_loss, rtol=0, atol=0)
+                torch.testing.assert_close(torch.autograd.grad(loss, self.student)[0],
+                    torch.autograd.grad(original_loss, self.student)[0], rtol=0, atol=0)
+
+    def test_gradient_statistics_zero_beta_and_empty_mask(self):
+        _, _, _, stats = dla.dlakd(self.student, self.teacher, self.labels,
+                                  beta=0., return_grad_stats=True)
+        self.assertEqual(stats[0].item(), int(self.mask.sum()))
+        self.assertGreater(stats[1].item(), 0.)
+        self.assertTrue((stats[2:] == 0).all())
+        _, _, _, stats = dla.dlakd(self.student, self.teacher, torch.full_like(self.labels, -100),
+                                  beta=1., features=self.features, return_grad_stats=True)
+        self.assertTrue((stats == 0).all())
+
     def test_identical_distributions(self):
         logits = self.teacher.detach().clone().requires_grad_(True)
         loss, fkl, geo = dla.dlakd(logits, self.teacher, self.labels, self.features, return_components=True)

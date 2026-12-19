@@ -131,7 +131,7 @@ class _DLAKDLoss(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature):
+    def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature, collect_grad_stats):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n = positions.numel()
@@ -144,6 +144,12 @@ class _DLAKDLoss(torch.autograd.Function):
         gradient = torch.empty((n, vocab), dtype=dtype, device=logits.device)
         fkl = torch.zeros((), dtype=dtype, device=logits.device)
         geo = torch.zeros_like(fkl)
+        # [supervised tokens, sum ||g_FKL||², sum ||g_geo||², sum <g_FKL,g_geo>].
+        # Gradients are per-token w.r.t. student logits, before averaging over
+        # positions or weighting by beta. Pool sufficient statistics, not ratios.
+        grad_stats = torch.zeros(4, dtype=dtype, device=logits.device)
+        if collect_grad_stats:
+            grad_stats[0] = n
 
         # A surrounding mixed-precision training context must not downcast
         # the probability-space projections or the loss/gradient reductions.
@@ -165,6 +171,8 @@ class _DLAKDLoss(torch.autograd.Function):
                 fkl += torch.where(p > 0, p * (log_p - log_q), 0.0).sum()
                 delta = q - p
                 grad = delta
+                if collect_grad_stats:
+                    grad_stats[1] += torch.linalg.vector_norm(delta).square()
                 if beta:
                     # Center along the residual-component axis, independently
                     # for every supervised context. No VxR or VxV tensor.
@@ -177,18 +185,27 @@ class _DLAKDLoss(torch.autograd.Function):
                     geo += (g.square().sum(dim=-1) / scale).sum()
                     grad_v = 2.0 * torch.bmm(g.unsqueeze(1), a).squeeze(1) / scale[:, None]
                     grad_q = grad_v @ weight.T
-                    grad = grad + beta * q * (grad_q - (q * grad_q).sum(dim=-1, keepdim=True))
+                    grad_q = grad_q - (q * grad_q).sum(dim=-1, keepdim=True)
+                    if collect_grad_stats:
+                        geo_grad = q * grad_q
+                        grad_stats[2] += torch.linalg.vector_norm(geo_grad).square()
+                        grad_stats[3] += torch.dot(delta.flatten(), geo_grad.flatten())
+                        del geo_grad
+                    grad = grad + beta * q * grad_q
                 gradient[start:end] = grad / (max(n, 1) * temperature)
 
         fkl = fkl / max(n, 1)
         geo = geo / max(n, 1)
+        # Both logit derivatives include the chain rule for student temperature.
+        if collect_grad_stats:
+            grad_stats[1:] /= temperature ** 2
         ctx.save_for_backward(positions, gradient)
-        ctx.mark_non_differentiable(fkl, geo)
-        return fkl + beta * geo, fkl, geo
+        ctx.mark_non_differentiable(fkl, geo, grad_stats)
+        return fkl + beta * geo, fkl, geo, grad_stats
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output, grad_fkl, grad_geo):
+    def backward(ctx, grad_output, grad_fkl, grad_geo, grad_stats):
         positions, gradient = ctx.saved_tensors
         result = torch.zeros(ctx.shape, dtype=ctx.logit_dtype, device=gradient.device)
         flat = result.view(-1, ctx.shape[-1])
@@ -196,16 +213,19 @@ class _DLAKDLoss(torch.autograd.Function):
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(start + ctx.chunk_size, positions.numel())
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return result, None, None, None, None, None, None, None
+        return result, None, None, None, None, None, None, None, None
 
 
 def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
-          chunk_size=128, student_temp=1.0, return_components=False):
+          chunk_size=128, student_temp=1.0, return_components=False, return_grad_stats=False):
     """Mean FKL(p,q) + beta * normalized centered DLA-MMD(p,q).
 
     ``features`` must be collected in the order of non-ignored labels. Beta=0
     is pure FKL and does not require attribution hooks. The optional component
     values are detached logging scalars; only the combined loss is differentiable.
+    ``return_grad_stats`` returns (total, fkl, geo, stats), where stats contains
+    the token count, squared gradient norms and dot product summed over tokens.
+    Geo statistics are zero placeholders when beta=0 (geometry is not computed).
     """
     if logits.shape != teacher_logits.shape or logits.shape[:-1] != labels.shape:
         raise ValueError("DLA-KD requires aligned logits, labels, and a shared token vocabulary")
@@ -218,7 +238,9 @@ def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
             raise ValueError("DLA features are required when beta > 0")
         if features.unembedding.shape != (logits.shape[-1], features.final_residual.shape[-1]):
             raise ValueError("DLA unembedding shape does not match teacher logits and hidden size")
-    total, fkl, geo = _DLAKDLoss.apply(
-        logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp
+    total, fkl, geo, stats = _DLAKDLoss.apply(
+        logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp, return_grad_stats
     )
+    if return_grad_stats:
+        return total, fkl, geo, stats
     return (total, fkl, geo) if return_components else total

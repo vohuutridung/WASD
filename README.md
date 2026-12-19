@@ -207,6 +207,39 @@ FKL is the true KL, unlike the legacy `forward_kl` implementation, which reports
 cross-entropy (the difference is the teacher's entropy, constant for the same
 batch and teacher).
 
+### DLA-KD training diagnostics
+
+Every `--log-interval` optimizer steps (default 4 in the launchers), the training
+run writes the DLA loss and gradient diagnostics to `log.txt` and appends one
+JSON record to `dla_metrics.jsonl` in the same run directory. The final partial
+window is also written. Use `--log-interval 1` for finer-grained logging. The
+JSONL is reset when a new training run starts in the same directory.
+
+| Field | Meaning |
+| --- | --- |
+| `dla_fkl`, `dla_geo`, `dla_weighted_geo` | Mean local microbatch losses, averaged across ranks and the window; weighted geo is `beta * geo` |
+| `dla_loss_ratio` | Weighted geo loss / FKL loss |
+| `dla_grad_fkl_rms`, `dla_grad_geo_rms` | Root mean squared L2 norm of the individual logit gradients over supervised tokens (unweighted) |
+| `dla_grad_weighted_geo_rms` | `beta * dla_grad_geo_rms` |
+| `dla_grad_ratio` | Weighted geo gradient RMS / FKL gradient RMS |
+| `dla_grad_cosine` | Cosine between concatenated FKL and geo token-logit gradients |
+| `dla_grad_kd_rms` | RMS of the combined FKL + weighted geo logit gradient |
+
+For each supervised token, these are gradients of its individual loss w.r.t.
+the student's logits (including the student temperature derivative), before
+batch mean reduction. Sums of squared norms and dot products are pooled across
+all ranks and microbatches before computing ratios/cosine, avoiding an average
+of per-batch ratios. The raw sums, token count, overall training and KD losses,
+beta, learning rate, epoch, step counters, world size, student temperature,
+KD ratio, and accumulation settings are also stored for
+offline analysis. These are **not** parameter gradients; auxiliary LM loss,
+backpropagation through the student network, gradient accumulation/averaging,
+AMP scaling and clipping are not included. The statistics reuse the analytic
+gradient calculations without any extra teacher forward or backward. Undefined
+metrics are JSON `null` (including uncomputed unweighted geo terms at beta=0).
+The diagnostics remain local; automatic HF checkpoint publication does not
+upload the training logs.
+
 Optionally, `train_0.1B_1.5B.sh` (without `_nolm`) uses the repository's original
 main training setup with student rollouts and OpenWebText auxiliary LM loss,
 selecting `--type adaptive-dlakd` instead of AMiD. Batch size 8 is deliberately
