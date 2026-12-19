@@ -221,6 +221,45 @@ Run the CPU math, mask, gradient, and tiny-model checks with:
 python tools/test_dlakd.py
 ```
 
+### Upload the best checkpoint to Hugging Face
+
+Add `--hf-repo-id username/model-name` to either DLA-KD launcher to upload
+the saved checkpoint with the highest validation ROUGE-L after successful
+training. No upload is performed by default. Authenticate first with a
+write-scoped `HF_TOKEN` environment variable (e.g. from Kaggle Secrets) or
+`hf auth login`.
+
+```bash
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
+  --hf-repo-id username/dlakd-gpt2-pilot
+```
+
+Only the selected model checkpoint folder (weights, config, tokenizer) is
+uploaded, once after all training workers exit. Newly created model repositories
+are public by default; `--hf-private` opts into a new private repository. An
+existing repository keeps its current visibility. Use a distinct repo per run
+or `--hf-folder experiment-name` (alias: `--hf-path-in-repo`) to upload into a
+subfolder instead of overwriting matching filenames at the root. For example,
+to store a run in an existing public model repository:
+
+```bash
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
+  --hf-repo-id username/dlakd-checkpoints --hf-folder gpt2-xl-to-base/beta2
+```
+
+Both evaluation and upload use `tools/find_best_ckpt.py`, which reads exact
+checkpoint/validation pairs from `checkpoint_metrics.jsonl` for new training
+runs (and falls back to the original log-based selection for older runs).
+Keep checkpoint and validation intervals aligned, as only saved checkpoints
+with validation ROUGE-L are eligible. If upload fails, local checkpoints are
+preserved; retry without training again:
+
+```bash
+python tools/upload_best_ckpt.py \
+  'results/gpt2/train/0.1B_1.5B#dlakd/main_beta2.0_bs8_lr0.0001_pilot' \
+  --repo-id username/dlakd-gpt2-pilot --hf-folder gpt2-xl-to-base/beta2
+```
+
 ## Evaluation
 
 Our evaluation scripts are directly adapted from [AMiD](https://github.com/aailab-kaist/AMiD) and [MiniLLM](https://github.com/microsoft/LMOps/tree/main/minillm).

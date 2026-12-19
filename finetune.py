@@ -375,6 +375,13 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
     total_dla_fkl, total_dla_geo = 0.0, 0.0
 
+    # Record only validations paired with a checkpoint saved in this run.
+    # Reset the index to avoid mixing scores from different experiments when
+    # a run directory is reused. The text log remains unchanged.
+    if args.save and dist.get_rank() == 0:
+        with open(os.path.join(args.save, "checkpoint_metrics.jsonl"), "w"):
+            pass
+
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
     # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
     prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
@@ -532,6 +539,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 total_dla_fkl, total_dla_geo = 0.0, 0.0
 
             # Checkpointing
+            checkpoint_saved = False
             if args.save and args.save_interval and global_step % args.save_interval == 0 and step % args.gradient_accumulation_steps == 0:
                 save_dir_path = os.path.join(args.save, str(global_step))
                 if args.model_parallel:
@@ -543,11 +551,15 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                         tokenizer.save_pretrained(save_dir_path)
                         model.module.save_pretrained(save_dir_path, safe_serialization=False)
                 dist.barrier()
+                checkpoint_saved = True
 
             # Evaluation
             if args.eval_interval and global_step % args.eval_interval == 0 and step % args.gradient_accumulation_steps == 0:
                 # curr_avg_loss, cur_res = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold)
-                curr_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold)
+                curr_avg_loss = evaluate(
+                    args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold,
+                    checkpoint_step=global_step if checkpoint_saved else None,
+                )
                 if "adaptive" in args.type:
                     if curr_avg_loss >= prev_avg_loss + args.loss_eps:
                         adaptive_threshold += 0.1
@@ -572,7 +584,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     return model
 
 
-def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, device, adaptive_threshold=None):
+def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, device, adaptive_threshold=None, checkpoint_step=None):
     collate_fn = dataset.collate
 
     if args.model_parallel:
@@ -664,6 +676,9 @@ def evaluate(args, tokenizer, model, dataset: LMTrainDataset, split, epoch, devi
             log_str = f"{split} | avg_loss: {avg_loss} | {res}"
         print_rank(log_str)
         save_rank(log_str, os.path.join(args.save, "log.txt"))
+        if split == "dev" and checkpoint_step is not None and "rougeL" in res:
+            save_rank(json.dumps({"step": checkpoint_step, "rougeL": res["rougeL"]}),
+                      os.path.join(args.save, "checkpoint_metrics.jsonl"))
 
     return all_loss / step # , [avg_loss, res["exact_match"], res["rougeL"]]
 

@@ -33,6 +33,37 @@ esac
 
 SAVE_PATH="${BASE_PATH}/results/gpt2/train/0.1B_1.5B#dlakd/${SETTING}_beta${BETA_GEO}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
 
+# Launcher-only options: upload once, after all torchrun workers finish.
+# HF authentication is handled by huggingface_hub (HF_TOKEN or cached login).
+HF_REPO_ID=""
+HF_PATH_IN_REPO=""
+HF_PUBLIC=1
+HF_VISIBILITY_SET=0
+TRAIN_EXTRA=()
+if (( $# > 7 )); then
+    shift 7
+    while (( $# > 0 )); do
+        case "$1" in
+            --hf-repo-id) HF_REPO_ID=${2:?"--hf-repo-id requires username/model"}; shift 2 ;;
+            --hf-folder|--hf-path-in-repo) HF_PATH_IN_REPO=${2:?"--hf-folder requires a subfolder"}; shift 2 ;;
+            --hf-public) HF_PUBLIC=1; HF_VISIBILITY_SET=1; shift ;;
+            --hf-private) HF_PUBLIC=0; HF_VISIBILITY_SET=1; shift ;;
+            --save) SAVE_PATH=${2:?"--save requires a directory"}; shift 2 ;;
+            --save=*) SAVE_PATH=${1#--save=}; shift ;;
+            *) TRAIN_EXTRA+=("$1"); shift ;;
+        esac
+    done
+fi
+if [[ -n "$HF_REPO_ID" ]]; then
+    if ! [[ "$HF_REPO_ID" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+        echo "--hf-repo-id must be username/model or organization/model" >&2
+        exit 2
+    fi
+elif [[ -n "$HF_PATH_IN_REPO" || "$HF_VISIBILITY_SET" -eq 1 ]]; then
+    echo "--hf-folder, --hf-public and --hf-private require --hf-repo-id" >&2
+    exit 2
+fi
+
 OPTS=(
     --base-path "$BASE_PATH" --model-path "$CKPT" --ckpt-name "$CKPT_NAME"
     --teacher-model-path "$TEACHER_CKPT" --teacher-ckpt-name xlarge-sft
@@ -60,8 +91,21 @@ mkdir -p "$SAVE_PATH"
 CMD=(torchrun --nproc_per_node "$GPUS_PER_NODE" --nnodes 1 --node_rank 0
      --master_addr localhost --master_port "$MASTER_PORT" "${BASE_PATH}/finetune.py"
      "${OPTS[@]}")
-if (( $# > 7 )); then
-    CMD+=("${@:8}")
+if [[ ${TRAIN_EXTRA[0]+set} == set ]]; then
+    CMD+=("${TRAIN_EXTRA[@]}")
 fi
 printf '%q ' "${CMD[@]}"; printf '\n'
 "${CMD[@]}"
+
+if [[ -n "$HF_REPO_ID" ]]; then
+    # set -e prevents publication if training fails. Run outside torchrun so
+    # that even a multi-GPU run performs exactly one upload.
+    UPLOAD=(python "${BASE_PATH}/tools/upload_best_ckpt.py" "$SAVE_PATH" --repo-id "$HF_REPO_ID")
+    if [[ -n "$HF_PATH_IN_REPO" ]]; then UPLOAD+=(--path-in-repo "$HF_PATH_IN_REPO"); fi
+    if [[ "$HF_PUBLIC" -eq 0 ]]; then UPLOAD+=(--private); fi
+    if ! "${UPLOAD[@]}"; then
+        echo "Training completed, but HF upload failed. Local checkpoints were kept. Retry without retraining:" >&2
+        printf '%q ' "${UPLOAD[@]}" >&2; printf '\n' >&2
+        exit 1
+    fi
+fi
