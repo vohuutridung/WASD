@@ -270,6 +270,35 @@ Run the evaluation from the repository root with either a checkpoint directory (
 bash ./scripts/gpt2/eval/run_eval.sh ${CKPT_OR_RUN} ${MASTER_PORT}
 ```
 
+You can also use a named training run or a Hugging Face model folder without
+constructing the configuration-specific checkpoint path:
+
+```bash
+# Latest locally saved and validated run; choose its best validation ROUGE-L
+bash scripts/gpt2/eval/run_eval.sh --latest --gpu-num 2 --num-seeds 2
+
+# Match the SAVE_NAME argument of the training launcher (e.g. pilot)
+bash scripts/gpt2/eval/run_eval.sh --run-name pilot --gpu-num 2 --num-seeds 2
+
+# If multiple configurations share that name, explicitly select the newest
+bash scripts/gpt2/eval/run_eval.sh --run-name pilot --latest --gpu-num 2 --num-seeds 2
+
+# Evaluate the best checkpoint previously uploaded to a public HF model repo
+bash scripts/gpt2/eval/run_eval.sh --hf-repo-id username/DLA-KD \
+  --hf-folder gpt2-xl-to-base/beta2 --gpu-num 2 --num-seeds 2
+```
+
+Local discovery searches `results/gpt2/train/` for runs with saved, validated
+checkpoints. `--latest` refers to the most recently updated validation record,
+not necessarily a finished run; an ambiguous name without `--latest` fails
+with the matching candidates. Explicit checkpoint/run paths remain supported.
+HF evaluation downloads only direct files in the selected folder using the Hub
+cache. Omit `--hf-folder` for a model stored at the repo root, and optionally
+pass `--hf-revision <branch/tag/commit>`. All evaluations share the same pinned
+commit; their output name includes the source and commit to avoid collisions
+with other models. Public HF repos do not require a token. Both sources still
+require the five evaluation datasets under `data/` as described above.
+
 By default this evaluates the five benchmarks (Dolly, Self-Instruct, Vicuna,
 Super NI, UnNI) with five seeds (`10 20 30 40 50`) on one GPU per evaluation.
 It writes the outputs to `results/gpt2/eval_main/` and summarizes the mean and

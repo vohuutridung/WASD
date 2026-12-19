@@ -16,7 +16,7 @@ from pathlib import Path
 ROUGE_PATTERN = re.compile(r"dev\s*\|.*?['\"]rougeL['\"]\s*:\s*([0-9]+(?:\.[0-9]+)?)")
 
 
-def select_best_checkpoint(run_dir):
+def select_best_checkpoint(run_dir, *, verbose=True):
     """Return (step, ROUGE-L) for the best available validated checkpoint."""
     run_dir = Path(run_dir)
     if not run_dir.is_dir():
@@ -56,8 +56,9 @@ def select_best_checkpoint(run_dir):
 
     best_step, best_score = max(candidates, key=lambda x: x[1])
 
-    for step, score in candidates:
-        print(f"step {step:>8d} | dev rougeL {score:.4f}" + ("  <- best" if step == best_step else ""), file=sys.stderr)
+    if verbose:
+        for step, score in candidates:
+            print(f"step {step:>8d} | dev rougeL {score:.4f}" + ("  <- best" if step == best_step else ""), file=sys.stderr)
     return best_step, best_score
 
 

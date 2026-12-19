@@ -22,8 +22,11 @@ def main():
     # Match the save path in arguments.py for --type eval_main.
     parts = args.method.strip("/").split("/")
     prefix = "_".join(parts[:-1])
-    name = f"{prefix}/{parts[-1]}" if prefix else parts[-1]
-    name_log = f"{prefix}#{parts[-1]}" if prefix else parts[-1]
+    if prefix and parts[-1].isdigit():
+        name = f"{prefix}/{parts[-1]}"
+        name_log = f"{prefix}#{parts[-1]}"
+    else:
+        name = name_log = "_".join(parts)
     if args.seeds != DEFAULT_SEEDS:
         # Do not overwrite the canonical five-seed paper summary with a pilot.
         name_log += "_seeds" + "-".join(map(str, args.seeds))

@@ -4,6 +4,9 @@ set -euo pipefail
 #   bash ./scripts/gpt2/eval/run_eval.sh <checkpoint> [MASTER_PORT] [GPU_NUM] [NUM_SEEDS]
 #   bash ./scripts/gpt2/eval/run_eval.sh <checkpoint> --gpu-num 2 --num-seeds 3
 #   bash ./scripts/gpt2/eval/run_eval.sh <checkpoint> --gpu-num 2 --seeds 10,30,50
+#   bash ./scripts/gpt2/eval/run_eval.sh --run-name pilot --gpu-num 2 --num-seeds 2
+#   bash ./scripts/gpt2/eval/run_eval.sh --latest --gpu-num 2 --num-seeds 2
+#   bash ./scripts/gpt2/eval/run_eval.sh --hf-repo-id username/model --hf-folder experiment --gpu-num 2 --num-seeds 2
 #
 # <checkpoint> is either a checkpoint directory  results/gpt2/train/<run>/<step>
 # or a training run directory                     results/gpt2/train/<run>
@@ -11,7 +14,8 @@ set -euo pipefail
 # Absolute paths and paths with or without the "results/gpt2/train/" prefix are accepted.
 
 usage() {
-    echo "Usage: $0 <checkpoint> [MASTER_PORT] [GPU_NUM] [NUM_SEEDS]"
+    echo "Usage: $0 [<checkpoint> [MASTER_PORT] [GPU_NUM] [NUM_SEEDS]] [options]"
+    echo "Sources: --run-name NAME [--latest], --latest, --hf-repo-id ID [--hf-folder FOLDER] [--hf-revision REV]"
     echo "Options: --master-port PORT --gpu-num NUM --num-seeds N (1-5) --seeds SEED,SEED,..."
 }
 
@@ -19,8 +23,12 @@ if [[ $# -eq 0 || $1 == --help || $1 == -h ]]; then
     usage
     exit 0
 fi
-ckpt=$1
-shift
+LOCAL_PATH=""
+RUN_NAME=""
+LATEST=0
+HF_REPO_ID=""
+HF_FOLDER=""
+HF_REVISION=""
 
 MASTER_PORT=29500
 GPU_NUM=1
@@ -30,11 +38,20 @@ CUSTOM_SEEDS=""
 NUM_SEEDS_SET=0
 
 # Keep the original positional interface, while accepting named options.
-if [[ $# -gt 0 && $1 != --* ]]; then MASTER_PORT=$1; shift; fi
-if [[ $# -gt 0 && $1 != --* ]]; then GPU_NUM=$1; shift; fi
-if [[ $# -gt 0 && $1 != --* ]]; then NUM_SEEDS=$1; NUM_SEEDS_SET=1; shift; fi
+if [[ $# -gt 0 && $1 != --* ]]; then
+    LOCAL_PATH=$1; shift
+    if [[ $# -gt 0 && $1 != --* ]]; then MASTER_PORT=$1; shift; fi
+    if [[ $# -gt 0 && $1 != --* ]]; then GPU_NUM=$1; shift; fi
+    if [[ $# -gt 0 && $1 != --* ]]; then NUM_SEEDS=$1; NUM_SEEDS_SET=1; shift; fi
+fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --local-path) LOCAL_PATH=${2:?"--local-path requires a path"}; shift 2 ;;
+        --run-name) RUN_NAME=${2:?"--run-name requires a name"}; shift 2 ;;
+        --latest) LATEST=1; shift ;;
+        --hf-repo-id) HF_REPO_ID=${2:?"--hf-repo-id requires username/model"}; shift 2 ;;
+        --hf-folder|--hf-path-in-repo) HF_FOLDER=${2:?"--hf-folder requires a folder"}; shift 2 ;;
+        --hf-revision) HF_REVISION=${2:?"--hf-revision requires a revision"}; shift 2 ;;
         --master-port) MASTER_PORT=${2:?"--master-port requires a value"}; shift 2 ;;
         --gpu-num) GPU_NUM=${2:?"--gpu-num requires a value"}; shift 2 ;;
         --num-seeds) NUM_SEEDS=${2:?"--num-seeds requires a value"}; NUM_SEEDS_SET=1; shift 2 ;;
@@ -68,31 +85,23 @@ for seed in "${SEEDS[@]}"; do
     fi
     seen+="$seed "
 done
-TRAIN_ROOT="results/gpt2/train"
-
-# normalize to a path relative to results/gpt2/train/
-ckpt=${ckpt%/}
-case "${ckpt}" in
-    *"${TRAIN_ROOT}/"*) ckpt=${ckpt#*"${TRAIN_ROOT}/"} ;;
-esac
-
-# a run directory: pick the checkpoint with the best validation ROUGE-L
-if [[ ! "$(basename "${ckpt}")" =~ ^[0-9]+$ ]]; then
-    step=$(python ./tools/find_best_ckpt.py "${TRAIN_ROOT}/${ckpt}") || exit 1
-    ckpt="${ckpt}/${step}"
-fi
-
-if [ ! -d "${TRAIN_ROOT}/${ckpt}" ]; then
-    echo "checkpoint not found: ${TRAIN_ROOT}/${ckpt}"
-    exit 1
-fi
-echo "Evaluating ${TRAIN_ROOT}/${ckpt}"
+RESOLVE=(python ./tools/resolve_eval_model.py)
+if [[ -n "$LOCAL_PATH" ]]; then RESOLVE+=(--local-path "$LOCAL_PATH"); fi
+if [[ -n "$RUN_NAME" ]]; then RESOLVE+=(--run-name "$RUN_NAME"); fi
+if [[ "$LATEST" -eq 1 ]]; then RESOLVE+=(--latest); fi
+if [[ -n "$HF_REPO_ID" ]]; then RESOLVE+=(--hf-repo-id "$HF_REPO_ID"); fi
+if [[ -n "$HF_FOLDER" ]]; then RESOLVE+=(--hf-folder "$HF_FOLDER"); fi
+if [[ -n "$HF_REVISION" ]]; then RESOLVE+=(--hf-revision "$HF_REVISION"); fi
+resolved=$("${RESOLVE[@]}")
+IFS=$'\t' read -r ckpt MODEL_PATH <<< "$resolved"
+echo "Evaluating ${MODEL_PATH}"
+echo "Result name: ${ckpt}"
 echo "GPUs per evaluation: ${GPU_NUM}; seeds (${#SEEDS[@]}): ${SEEDS[*]}"
 
 for seed in "${SEEDS[@]}"
 do
     for benchmark in dolly self_inst vicuna sinst uinst; do
-        bash "./scripts/gpt2/eval/eval_main_${benchmark}.sh" ./ "$MASTER_PORT" "$GPU_NUM" "$ckpt" --seed "$seed" --eval-batch-size 16
+        bash "./scripts/gpt2/eval/eval_main_${benchmark}.sh" ./ "$MASTER_PORT" "$GPU_NUM" "$ckpt" --model-path "$MODEL_PATH" --seed "$seed" --eval-batch-size 16
     done
 done
 
