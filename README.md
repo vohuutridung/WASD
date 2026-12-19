@@ -315,13 +315,17 @@ bash ./scripts/gpt2/eval/run_eval.sh "${CKPT_OR_RUN}" --gpu-num 2 --num-seeds 3
 
 # Explicit seed list (10 evaluations total)
 bash ./scripts/gpt2/eval/run_eval.sh "${CKPT_OR_RUN}" --gpu-num 2 --seeds 10,30
+
+# Batch size 32 per GPU (64 examples per distributed batch on two GPUs)
+bash ./scripts/gpt2/eval/run_eval.sh --latest --gpu-num 2 --num-seeds 2 --eval-batch-size 32
 ```
 
 `--num-seeds` accepts 1–5 and takes the first N standard seeds. The default
-evaluation batch size is 16 per GPU. Nonstandard seed selections use a summary
+evaluation batch size is 16 per GPU; override it with `--eval-batch-size N`
+for either local or HF evaluation. Nonstandard seed selections use a summary
 filename suffixed with `_seeds10-20-30` (for example), leaving the canonical
 five-seed summary untouched. As generation uses rank-dependent RNG, keep the
-GPU count fixed when comparing sampled results across methods.
+GPU count and evaluation batch size fixed when comparing sampled results across methods.
 
 
 ## Acknowledgements

@@ -5,7 +5,7 @@ set -euo pipefail
 #   bash ./scripts/gpt2/eval/run_eval.sh <checkpoint> --gpu-num 2 --num-seeds 3
 #   bash ./scripts/gpt2/eval/run_eval.sh <checkpoint> --gpu-num 2 --seeds 10,30,50
 #   bash ./scripts/gpt2/eval/run_eval.sh --run-name pilot --gpu-num 2 --num-seeds 2
-#   bash ./scripts/gpt2/eval/run_eval.sh --latest --gpu-num 2 --num-seeds 2
+#   bash ./scripts/gpt2/eval/run_eval.sh --latest --gpu-num 2 --num-seeds 2 --eval-batch-size 32
 #   bash ./scripts/gpt2/eval/run_eval.sh --hf-repo-id username/model --hf-folder experiment --gpu-num 2 --num-seeds 2
 #
 # <checkpoint> is either a checkpoint directory  results/gpt2/train/<run>/<step>
@@ -17,6 +17,7 @@ usage() {
     echo "Usage: $0 [<checkpoint> [MASTER_PORT] [GPU_NUM] [NUM_SEEDS]] [options]"
     echo "Sources: --run-name NAME [--latest], --latest, --hf-repo-id ID [--hf-folder FOLDER] [--hf-revision REV]"
     echo "Options: --master-port PORT --gpu-num NUM --num-seeds N (1-5) --seeds SEED,SEED,..."
+    echo "         --eval-batch-size N (per GPU; default: 16)"
 }
 
 if [[ $# -eq 0 || $1 == --help || $1 == -h ]]; then
@@ -32,6 +33,7 @@ HF_REVISION=""
 
 MASTER_PORT=29500
 GPU_NUM=1
+EVAL_BATCH_SIZE=16
 NUM_SEEDS=5
 DEFAULT_SEEDS=(10 20 30 40 50)
 CUSTOM_SEEDS=""
@@ -54,6 +56,7 @@ while [[ $# -gt 0 ]]; do
         --hf-revision) HF_REVISION=${2:?"--hf-revision requires a revision"}; shift 2 ;;
         --master-port) MASTER_PORT=${2:?"--master-port requires a value"}; shift 2 ;;
         --gpu-num) GPU_NUM=${2:?"--gpu-num requires a value"}; shift 2 ;;
+        --eval-batch-size) EVAL_BATCH_SIZE=${2:?"--eval-batch-size requires a value"}; shift 2 ;;
         --num-seeds) NUM_SEEDS=${2:?"--num-seeds requires a value"}; NUM_SEEDS_SET=1; shift 2 ;;
         --seeds) CUSTOM_SEEDS=${2:?"--seeds requires comma-separated seeds"}; shift 2 ;;
         --help|-h) usage; exit 0 ;;
@@ -63,6 +66,9 @@ done
 
 if ! [[ $GPU_NUM =~ ^[1-9][0-9]*$ ]]; then
     echo "GPU_NUM must be a positive integer" >&2; exit 2
+fi
+if ! [[ $EVAL_BATCH_SIZE =~ ^[1-9][0-9]*$ ]]; then
+    echo "--eval-batch-size must be a positive integer" >&2; exit 2
 fi
 if [[ -n $CUSTOM_SEEDS ]]; then
     if [[ $NUM_SEEDS_SET -eq 1 ]]; then
@@ -97,11 +103,12 @@ IFS=$'\t' read -r ckpt MODEL_PATH <<< "$resolved"
 echo "Evaluating ${MODEL_PATH}"
 echo "Result name: ${ckpt}"
 echo "GPUs per evaluation: ${GPU_NUM}; seeds (${#SEEDS[@]}): ${SEEDS[*]}"
+echo "Eval batch size per GPU: ${EVAL_BATCH_SIZE}"
 
 for seed in "${SEEDS[@]}"
 do
     for benchmark in dolly self_inst vicuna sinst uinst; do
-        bash "./scripts/gpt2/eval/eval_main_${benchmark}.sh" ./ "$MASTER_PORT" "$GPU_NUM" "$ckpt" --model-path "$MODEL_PATH" --seed "$seed" --eval-batch-size 16
+        bash "./scripts/gpt2/eval/eval_main_${benchmark}.sh" ./ "$MASTER_PORT" "$GPU_NUM" "$ckpt" --model-path "$MODEL_PATH" --seed "$seed" --eval-batch-size "$EVAL_BATCH_SIZE"
     done
 done
 

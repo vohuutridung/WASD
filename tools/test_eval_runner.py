@@ -33,6 +33,7 @@ class EvalRunnerTest(unittest.TestCase):
         launcher = binary_dir / "torchrun"
         launcher.write_text(f"#!{sys.executable}\n" + '''
 import json
+import os
 from pathlib import Path
 import sys
 args = sys.argv[1:]
@@ -40,6 +41,7 @@ def last(flag):
     return [args[i + 1] for i, arg in enumerate(args) if arg == flag][-1]
 gpu = int(last("--nproc_per_node"))
 assert str(gpu) == last("--n-gpu")
+assert int(last("--eval-batch-size")) == int(os.environ.get("EXPECTED_EVAL_BATCH_SIZE", "16"))
 seed = int(last("--seed"))
 metric = last("--data-names")
 parts = last("--ckpt-name").split("/")
@@ -93,6 +95,11 @@ with open("models.jsonl", "a") as f:
         self.assert_launches(2, [10])
         self.assertIn("10.00 (0.00)", self.summary("_seeds10").read_text())
 
+    def test_custom_eval_batch_size(self):
+        self.env["EXPECTED_EVAL_BATCH_SIZE"] = "32"
+        self.run_eval("--gpu-num", "2", "--num-seeds", "2", "--eval-batch-size", "32")
+        self.assert_launches(2, [10, 20])
+
     def test_custom_seeds(self):
         self.run_eval("--gpu-num", "2", "--seeds", "30,50")
         self.assert_launches(2, [30, 50])
@@ -100,6 +107,8 @@ with open("models.jsonl", "a") as f:
 
     def test_invalid_selection_fails_before_launch(self):
         self.run_eval("--gpu-num", "0", success=False)
+        self.run_eval("--eval-batch-size", "0", success=False)
+        self.run_eval("--eval-batch-size", "1.5", success=False)
         self.run_eval("--num-seeds", "6", success=False)
         self.run_eval("--seeds", "10,10", success=False)
         self.run_eval("--num-seeds", "2", "--seeds", "10,20", success=False)
@@ -165,8 +174,10 @@ def snapshot_download(**kwargs):
         path.touch()
     return str(root)
 ''')
+        self.env["EXPECTED_EVAL_BATCH_SIZE"] = "64"
         self.run_eval("--hf-repo-id", "user/model", "--hf-folder", "gpt2/beta100",
-                      "--hf-revision", "main", "--gpu-num", "2", "--num-seeds", "2", checkpoint=None)
+                      "--hf-revision", "main", "--gpu-num", "2", "--num-seeds", "2",
+                      "--eval-batch-size", "64", checkpoint=None)
         self.assert_launches(2, [10, 20])
         downloads = [json.loads(line) for line in (self.cwd / "downloads.jsonl").read_text().splitlines()]
         self.assertEqual(len(downloads), 1)
