@@ -77,7 +77,7 @@ OPTS=(
     --log-interval 4 --mid-log-num -1 --save "$SAVE_PATH" --seed 10
     --deepspeed --deepspeed_config "${BASE_PATH}/configs/deepspeed/ds_config_zero1_bf16.json"
     --do-sample --top-k 0 --top-p 1.0 --temperature 1.0
-    --dla-geo-weight "$BETA_GEO" --dla-eps 1e-8 --dla-chunk-size 128 --student-temp 1.0
+    --dla-geo-weight "$BETA_GEO" --dla-eps 1e-8 --dla-chunk-size 128 --student-temp 2.0
     "${SETTING_ARGS[@]}"
 )
 
