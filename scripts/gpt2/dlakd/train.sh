@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -e
+
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
+  ./ 2012 1 1000.0 8 0.0001 pilot \
+  --gradient-accumulation-steps 4 \
+  --epochs 20 \
+  --hf-repo-id vohuutridung/DLA-KD \
+  --hf-folder gpt2-xl-to-base/v2_20epochs
