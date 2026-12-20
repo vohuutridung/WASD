@@ -11,6 +11,7 @@ import unittest
 from find_best_ckpt import select_best_checkpoint
 
 ROOT = Path(__file__).resolve().parents[1]
+ANALYSIS_FILES = ("dla_metrics.jsonl", "checkpoint_metrics.jsonl", "log.txt", "args.json")
 
 
 class UploadTests(unittest.TestCase):
@@ -67,7 +68,12 @@ for step in [100, 200]:
     p.mkdir(parents=True, exist_ok=True)
     (p / "config.json").touch()
     (p / "model.safetensors").touch()
-(run / "checkpoint_metrics.jsonl").write_text('{"step":100,"rougeL":31}\n{"step":200,"rougeL":29}\n')
+(run / "log.txt").write_text("dev | {'rougeL': 31}\ndev | {'rougeL': 29}\n")
+if not os.environ.get("LEGACY_TRAIN"):
+    (run / "checkpoint_metrics.jsonl").write_text('{"step":100,"rougeL":31}\n{"step":200,"rougeL":29}\n')
+    (run / "dla_metrics.jsonl").write_text('{"global_step":100,"dla_grad_ratio":0.5}\n{"global_step":200,"dla_grad_ratio":0.8}\n')
+    (run / "args.json").write_text('{"dla_geo_weight":2.0,"epochs":1}\n')
+(run / "unrelated.txt").write_text("Do not upload unrelated training files")
 ''')
         launcher.chmod(0o755)
         (self.root / "huggingface_hub.py").write_text('''
@@ -80,6 +86,8 @@ class HfApi:
     def upload_folder(self, **kwargs):
         with open(os.environ["MOCK_HF_CALLS"], "a") as f:
             f.write(json.dumps(["upload", kwargs]) + "\\n")
+        if os.environ.get("FAIL_UPLOAD"):
+            raise RuntimeError("simulated network failure")
         return "fake commit"
 ''')
         return dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
@@ -103,6 +111,44 @@ class HfApi:
         self.assertEqual(calls[1][0], "upload")
         self.assertEqual(calls[1][1]["folder_path"], str(custom_run / "100"))
         self.assertEqual(calls[1][1]["path_in_repo"], "experiment")
+        checkpoint = custom_run / "100"
+        for filename in ANALYSIS_FILES:
+            # Preserve the entire training history, including steps later
+            # than the selected best checkpoint.
+            self.assertEqual((checkpoint / filename).read_bytes(), (custom_run / filename).read_bytes())
+            self.assertFalse((custom_run / "200" / filename).exists())
+        self.assertFalse((checkpoint / "unrelated.txt").exists())
+        self.assertEqual(json.loads((checkpoint / "best_checkpoint.json").read_text()), {
+            "best_step": 100, "validation_rougeL": 31.0,
+            "analysis_scope": "full_training_run", "analysis_files": list(ANALYSIS_FILES),
+            "missing_analysis_files": [],
+        })
+        self.assertIsNone(calls[1][1]["ignore_patterns"])
+
+    def test_legacy_run_uploads_available_logs_only(self):
+        env = self.prepare_launcher()
+        env["LEGACY_TRAIN"] = "1"
+        custom_run = self.root / "legacy"
+        result = self.run_launcher(env, "--hf-repo-id", "user/model", "--save", str(custom_run))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checkpoint = custom_run / "100"
+        metadata = json.loads((checkpoint / "best_checkpoint.json").read_text())
+        self.assertEqual(metadata["analysis_files"], ["log.txt"])
+        self.assertTrue((checkpoint / "log.txt").is_file())
+        self.assertFalse((checkpoint / "dla_metrics.jsonl").exists())
+        calls = [json.loads(line) for line in (self.root / "hf_calls.jsonl").read_text().splitlines()]
+        self.assertEqual(set(calls[1][1]["ignore_patterns"]), set(ANALYSIS_FILES) - {"log.txt"})
+        self.assertIn("Analysis file not found", result.stderr)
+
+    def test_failed_upload_preserves_checkpoint_and_logs_for_retry(self):
+        env = self.prepare_launcher()
+        env["FAIL_UPLOAD"] = "1"
+        custom_run = self.root / "failed upload"
+        result = self.run_launcher(env, "--hf-repo-id", "org/model", "--save", str(custom_run))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Retry without retraining", result.stderr)
+        for name in (*ANALYSIS_FILES, "best_checkpoint.json", "model.safetensors"):
+            self.assertTrue((custom_run / "100" / name).is_file())
 
     def test_no_upload_without_option(self):
         result = self.run_launcher(self.prepare_launcher())

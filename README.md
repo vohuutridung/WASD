@@ -237,8 +237,9 @@ backpropagation through the student network, gradient accumulation/averaging,
 AMP scaling and clipping are not included. The statistics reuse the analytic
 gradient calculations without any extra teacher forward or backward. Undefined
 metrics are JSON `null` (including uncomputed unweighted geo terms at beta=0).
-The diagnostics remain local; automatic HF checkpoint publication does not
-upload the training logs.
+When HF checkpoint publication is enabled, these diagnostics are included
+alongside the selected checkpoint, so they survive deletion of the training
+instance.
 
 Optionally, `train_0.1B_1.5B.sh` (without `_nolm`) uses the repository's original
 main training setup with student rollouts and OpenWebText auxiliary LM loss,
@@ -267,8 +268,26 @@ bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
   --hf-repo-id username/dlakd-gpt2-pilot
 ```
 
-Only the selected model checkpoint folder (weights, config, tokenizer) is
-uploaded, once after all training workers exit. Newly created model repositories
+The selected model checkpoint folder (weights, config, tokenizer) is
+uploaded, once after all training workers exit, together with the following
+analysis files copied from the training run into that same checkpoint folder:
+
+| File | Contents |
+| --- | --- |
+| `dla_metrics.jsonl` | Full training history of DLA-KD losses and logit-gradient diagnostics |
+| `checkpoint_metrics.jsonl` | Validation ROUGE-L for each saved checkpoint |
+| `log.txt` | Training and validation text logs |
+| `args.json` | Training arguments and hyperparameters |
+| `best_checkpoint.json` | Selected checkpoint step, validation ROUGE-L, and analysis file manifest |
+
+Logs cover the full training run, not just the steps up to the best checkpoint.
+Older runs missing some analysis files are supported with a warning; no
+placeholder logs are generated. Other checkpoints, generated responses, and
+unrelated run files are not copied into the upload. Wait for `Upload complete`
+before deleting an ephemeral GPU instance. The later five-benchmark evaluation
+produces its own results and is not part of this training-time upload.
+
+Newly created model repositories
 are public by default; `--hf-private` opts into a new private repository. An
 existing repository keeps its current visibility. Use a distinct repo per run
 or `--hf-folder experiment-name` (alias: `--hf-path-in-repo`) to upload into a
