@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 
 hf download MiniLLM/teacher-gpt2-1.5B --repo-type model --local-dir ./results/gpt2/train/sft/gpt2-xlarge
 hf download MiniLLM/init-gpt2-120M --repo-type model --local-dir ./results/gpt2/train/init/gpt2-base
