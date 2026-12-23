@@ -254,10 +254,11 @@ GMD is the Python default, so no objective-specific flags are required.
 Default GMD local names include a `gmd` tag instead of a beta tag. Use a
 distinct `SAVE_NAME` or `--save` for separate GMD experiments, and pass
 `--dla-objective legacy --dla-geo-weight BETA` to run the legacy loss.
-The original `run_all.sh` wrappers still target
-`gpt2-xl-to-base/v4_20epochs_beta2000_amid` in the existing HF repo; change
-the HF folder in both wrappers if you want to avoid overwriting that run.
-The original HF_TOKEN placeholder in `run_all.sh` is also retained.
+The current `train.sh` uploads to `gpt2-xl-to-base/v5_20epochs_gmd_amid`.
+Evaluation is currently commented out in `run_all.sh`; its separate
+`eval.sh` still points to the legacy v4 folder. If evaluating GMD, pass the
+v5 folder to `scripts/gpt2/eval/run_eval.sh`. The HF_TOKEN placeholder in
+`run_all.sh` must be replaced or the authenticated launcher run directly.
 
 GMD uses the existing `dla_metrics.jsonl` and `log.txt` so checkpoint
 upload continues to include diagnostics. The JSONL records token-weighted
@@ -276,6 +277,7 @@ vocabulary, mask and limiting-behavior checks):
 python tools/test_dla_gmd.py
 python tools/test_dlakd.py
 python tools/test_dla_metrics.py
+python tools/test_gmd_pipeline.py
 python tools/test_hf_upload.py
 ```
 
@@ -291,6 +293,27 @@ It reports median forward/backward times and incremental peak allocated
 CUDA memory for both objectives. Increase the context count to a realistic
 microbatch only after a successful smaller run. The numbers are not total
 model training runtime or total GPU memory.
+
+For an actual short GPU training stress test, after the normal setup has
+downloaded the models and datasets, keep the production microbatch size
+and GMD parameters but cap training at two optimizer updates. Save and
+validate a local checkpoint at the end, without HF upload:
+
+```bash
+STRESS_DIR="./results/gpt2/stress/gmd-$(date +%Y%m%d-%H%M%S)"
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
+  ./ 2012 1 16 0.0001 stress \
+  --gradient-accumulation-steps 2 --epochs 1 --total-iters 2 \
+  --train-num 64 --dev-num 8 --eval-batch-size 4 \
+  --gmd-estimator chain --gmd-num-samples 8 --gmd-sigma-scale 0.25 \
+  --gmd-context-chunk-size 8 --gmd-vocab-chunk-size 0 \
+  --save-interval 2 --eval-interval 2 --log-interval 1 --mid-log-num 2 \
+  --save "$STRESS_DIR"
+```
+
+Expect two optimizer updates (four training microbatches), two
+`dla_metrics.jsonl` records, and a local checkpoint at `$STRESS_DIR/2`
+with a matching validation entry in `checkpoint_metrics.jsonl`.
 
 ## DLA-KD legacy (experimental baseline)
 

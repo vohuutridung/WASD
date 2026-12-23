@@ -668,12 +668,18 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 # total_res.append([step]+cur_res)
                 model.train()
 
-            step += 1
+            # `step` is the 1-based index of the microbatch that just ran.
+            # Advance the optimizer-step counter only after its accumulation
+            # boundary, matching DeepSpeed's model.step() and logging above.
             if step % args.gradient_accumulation_steps == 0:
                 global_step += 1
+            step += 1
 
             if global_step > args.total_iters:
                 break
+        # Stop across epochs as well, including a deliberately short stress run.
+        if global_step > args.total_iters:
+            break
 
     # Do not lose the final short window when total_iters is not a multiple of
     # log_interval. Also persist diagnostics for incomplete accumulation windows.

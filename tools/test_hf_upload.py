@@ -172,6 +172,25 @@ class HfApi:
                 self.assertIn("positional BETA_GEO argument was removed", result.stderr)
                 self.assertFalse((self.root / "results").exists())
 
+    def test_gmd_stress_flags_reach_training_without_upload(self):
+        run = self.root / "stress"
+        flags = {
+            "--gmd-estimator": "chain", "--gmd-num-samples": "8",
+            "--gmd-sigma-scale": "0.25", "--gmd-context-chunk-size": "8",
+            "--gmd-vocab-chunk-size": "0", "--gradient-accumulation-steps": "2",
+            "--epochs": "1", "--total-iters": "2", "--train-num": "64",
+            "--dev-num": "8", "--eval-batch-size": "4",
+            "--save-interval": "2", "--eval-interval": "2", "--log-interval": "1",
+        }
+        extra = [item for pair in flags.items() for item in pair]
+        result = self.run_launcher(self.prepare_launcher(), "--save", str(run), *extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = json.loads((run / "mock_train_args.json").read_text())
+        for flag, expected in flags.items():
+            with self.subTest(flag=flag):
+                self.assertEqual([args[i + 1] for i, x in enumerate(args) if x == flag][-1], expected)
+        self.assertFalse((self.root / "hf_calls.jsonl").exists())
+
     def test_upload_once_after_success(self):
         env = self.prepare_launcher()
         custom_run = self.root / "custom run"
