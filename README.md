@@ -162,8 +162,8 @@ Both DLA launchers now default to **DLA-induced Gaussian mixture divergence
 `--type adaptive-amid-dlakd` (main/AMiD) continue to select the training
 framework, not the divergence. Pass `--dla-objective legacy` to recover the
 unchanged FKL + geometric MMD baseline described below. The positional
-`BETA_GEO` argument is still accepted for backwards compatibility, but is
-ignored by GMD, including when it is zero.
+`BETA_GEO` argument has been removed. Only legacy runs use the named
+`--dla-geo-weight` flag; GMD needs neither beta nor the legacy chunk size.
 
 At each supervised position, use the existing normalized, centered teacher
 DLA signatures `phi_v = (W B P)[v,:] / sqrt(S)`. In DLA space, each vocabulary
@@ -233,27 +233,31 @@ been tuned on the real model.
 ### Running GMD or the preserved baseline
 
 ```bash
-# Default GMD, main/AMiD setting (BETA_GEO positional slot is ignored)
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 0 8 0.0001 gmd_pilot
+# Default GMD, main/AMiD setting
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 8 0.0001 gmd_pilot
 
 # Default GMD, standalone/no-LM setting
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 0 8 0.0001 gmd_pilot
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 8 0.0001 gmd_pilot
 
 # Fixed bandwidth (illustrative, not a recommended tuned value), direct estimator
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 0 8 0.0001 gmd_direct \
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 8 0.0001 gmd_direct \
   --gmd-sigma 0.03 --gmd-estimator direct --gmd-num-samples 16
 
 # Legacy FKL + geometric MMD (main/AMiD)
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 2000 16 0.0001 legacy \
-  --dla-objective legacy
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 16 0.0001 legacy \
+  --dla-objective legacy --dla-geo-weight 2000
 ```
 
-The default `run_all.sh` training and evaluation wrappers use
-`gpt2-xl-to-base/v5_20epochs_gmd_amid` in the existing HF repo. To explicitly
-run the legacy pipeline, use `DLA_OBJECTIVE=legacy bash run_all.sh` (the
-legacy v4 HF destination is retained). Override both wrappers' shared HF
-subfolder with `DLA_HF_FOLDER` as needed. GMD local path names include
-estimator, sigma/auto scale and M; legacy paths keep their original beta tag.
+Both launchers now accept
+`BASE_PATH MASTER_PORT GPU_NUM BATCH_SIZE LR SAVE_NAME [extra flags...]`.
+GMD is the Python default, so no objective-specific flags are required.
+Default GMD local names include a `gmd` tag instead of a beta tag. Use a
+distinct `SAVE_NAME` or `--save` for separate GMD experiments, and pass
+`--dla-objective legacy --dla-geo-weight BETA` to run the legacy loss.
+The original `run_all.sh` wrappers still target
+`gpt2-xl-to-base/v4_20epochs_beta2000_amid` in the existing HF repo; change
+the HF folder in both wrappers if you want to avoid overwriting that run.
+The original HF_TOKEN placeholder in `run_all.sh` is also retained.
 
 GMD uses the existing `dla_metrics.jsonl` and `log.txt` so checkpoint
 upload continues to include diagnostics. The JSONL records token-weighted
@@ -316,17 +320,17 @@ identical depth or hidden size. Teacher residual extraction supports GPT-2
 
 Use the same original student checkpoint and teacher checkpoint as the WASD
 `nolm` comparison. The launcher accepts
-`BASE_PATH MASTER_PORT GPU_NUM BETA_GEO BATCH_SIZE LR SAVE_NAME [extra flags...]`:
+`BASE_PATH MASTER_PORT GPU_NUM BATCH_SIZE LR SAVE_NAME [extra flags...]`:
 
 ```bash
 # Standalone DLA-KD: beta_geo=1 (initial value, not tuned)
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 1 8 0.0001 pilot --dla-objective legacy
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 8 0.0001 pilot --dla-objective legacy --dla-geo-weight 1
 
 # Matched pure FKL baseline, with no DLA hooks
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2013 1 0 8 0.0001 fkl --dla-objective legacy
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2013 1 8 0.0001 fkl --dla-objective legacy --dla-geo-weight 0
 
 # Sweep geometric weight / reduce temporary geometry memory
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 100 8 0.0001 beta100 --dla-objective legacy --dla-chunk-size 64
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 8 0.0001 beta100 --dla-objective legacy --dla-geo-weight 100 --dla-chunk-size 64
 ```
 
 `--type dlakd` selects the standalone training setting; `--dla-objective legacy` selects this loss. `--dla-geo-weight` defaults to
@@ -398,8 +402,8 @@ Main checkpoints now use `main_amid_...` run names to avoid reusing the old
 standalone `main_...` run paths. The `_nolm` launcher remains standalone.
 
 ```bash
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 2000 16 0.0001 amid_pilot \
-  --dla-objective legacy --gradient-accumulation-steps 2 --amid-alpha -5 --amid-lam 0.5
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 16 0.0001 amid_pilot \
+  --dla-objective legacy --dla-geo-weight 2000 --gradient-accumulation-steps 2 --amid-alpha -5 --amid-lam 0.5
 ```
 
 Batch size 8 is deliberately
@@ -423,7 +427,7 @@ write-scoped `HF_TOKEN` environment variable (e.g. from Kaggle Secrets) or
 `hf auth login`.
 
 ```bash
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 0 8 0.0001 gmd_pilot \
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 8 0.0001 gmd_pilot \
   --hf-repo-id username/dlakd-gmd-gpt2-pilot
 ```
 
@@ -454,8 +458,8 @@ subfolder instead of overwriting matching filenames at the root. For example,
 to store a run in an existing public model repository:
 
 ```bash
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
-  --dla-objective legacy --hf-repo-id username/dlakd-checkpoints --hf-folder gpt2-xl-to-base/beta2
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 8 0.0001 pilot \
+  --dla-objective legacy --dla-geo-weight 2.0 --hf-repo-id username/dlakd-checkpoints --hf-folder gpt2-xl-to-base/beta2
 ```
 
 Both evaluation and upload use `tools/find_best_ckpt.py`, which reads exact

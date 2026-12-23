@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# BASE_PATH MASTER_PORT GPU_NUM BETA_GEO BATCH_SIZE LR SAVE_NAME [extra flags...]
-# BETA_GEO is retained for legacy compatibility; GMD ignores it.
+# BASE_PATH MASTER_PORT GPU_NUM BATCH_SIZE LR SAVE_NAME [extra flags...]
+# For legacy loss only: --dla-objective legacy --dla-geo-weight BETA_GEO
 BASE_PATH=${1:-./}
 MASTER_PORT=${2:-2012}
 GPUS_PER_NODE=${3:-1}
-BETA_GEO=${4:-1.0}
-BATCH_SIZE=${5:-8}
-LR=${6:-0.0001}
-SAVE_NAME=${7:-dlakd}
+BATCH_SIZE=${4:-8}
+LR=${5:-0.0001}
+SAVE_NAME=${6:-dlakd}
+
+if ! [[ "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]] || { (( $# > 6 )) && [[ "$7" != --* ]]; }; then
+    echo "Usage: $0 BASE_PATH MASTER_PORT GPU_NUM BATCH_SIZE LR SAVE_NAME [extra flags...]" >&2
+    echo "The positional BETA_GEO argument was removed. For legacy use --dla-objective legacy --dla-geo-weight BETA." >&2
+    exit 2
+fi
 
 SETTING=${DLA_SETTING:-main}
 CKPT_NAME=gpt2-base
@@ -36,11 +41,9 @@ case "$SETTING" in
 esac
 
 SAVE_PATH=""
-OBJECTIVE=${DLA_OBJECTIVE:-gmd}
-GMD_ESTIMATOR=chain
-GMD_SIGMA=auto
-GMD_SIGMA_SCALE=0.25
-GMD_NUM_SAMPLES=8
+OBJECTIVE=gmd
+LEGACY_BETA=1.0
+LEGACY_FLAG=""
 
 # Launcher-only options: upload once, after all torchrun workers finish.
 # HF authentication is handled by huggingface_hub (HF_TOKEN or cached login).
@@ -49,8 +52,8 @@ HF_PATH_IN_REPO=""
 HF_PUBLIC=1
 HF_VISIBILITY_SET=0
 TRAIN_EXTRA=()
-if (( $# > 7 )); then
-    shift 7
+if (( $# > 6 )); then
+    shift 6
     while (( $# > 0 )); do
         case "$1" in
             --hf-repo-id) HF_REPO_ID=${2:?"--hf-repo-id requires username/model"}; shift 2 ;;
@@ -59,20 +62,12 @@ if (( $# > 7 )); then
             --hf-private) HF_PUBLIC=0; HF_VISIBILITY_SET=1; shift ;;
             --save) SAVE_PATH=${2:?"--save requires a directory"}; shift 2 ;;
             --save=*) SAVE_PATH=${1#--save=}; shift ;;
-            --dla-objective) OBJECTIVE=${2:?"--dla-objective requires gmd or legacy"}; shift 2 ;;
-            --dla-objective=*) OBJECTIVE=${1#--dla-objective=}; shift ;;
-            --gmd-estimator|--gmd-sigma|--gmd-sigma-scale|--gmd-num-samples)
-                case "$1" in
-                    --gmd-estimator) GMD_ESTIMATOR=${2:?"missing estimator"} ;;
-                    --gmd-sigma) GMD_SIGMA=${2:?"missing sigma"} ;;
-                    --gmd-sigma-scale) GMD_SIGMA_SCALE=${2:?"missing sigma scale"} ;;
-                    --gmd-num-samples) GMD_NUM_SAMPLES=${2:?"missing sample count"} ;;
-                esac
-                TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
-            --gmd-estimator=*) GMD_ESTIMATOR=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
-            --gmd-sigma=*) GMD_SIGMA=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
-            --gmd-sigma-scale=*) GMD_SIGMA_SCALE=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
-            --gmd-num-samples=*) GMD_NUM_SAMPLES=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
+            --dla-objective) OBJECTIVE=${2:?"--dla-objective requires gmd or legacy"}; TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
+            --dla-objective=*) OBJECTIVE=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
+            --dla-geo-weight) LEGACY_BETA=${2:?"--dla-geo-weight requires beta"}; LEGACY_FLAG="$1"; TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
+            --dla-geo-weight=*) LEGACY_BETA=${1#*=}; LEGACY_FLAG="--dla-geo-weight"; TRAIN_EXTRA+=("$1"); shift ;;
+            --dla-chunk-size) LEGACY_FLAG="$1"; TRAIN_EXTRA+=("$1" "${2:?"--dla-chunk-size requires a size"}"); shift 2 ;;
+            --dla-chunk-size=*) LEGACY_FLAG="--dla-chunk-size"; TRAIN_EXTRA+=("$1"); shift ;;
             *) TRAIN_EXTRA+=("$1"); shift ;;
         esac
     done
@@ -89,11 +84,13 @@ fi
 
 case "$OBJECTIVE" in
     gmd)
-        SIGMA_TAG="${GMD_SIGMA}"
-        if [[ "$GMD_SIGMA" == auto ]]; then SIGMA_TAG="auto${GMD_SIGMA_SCALE}"; fi
-        OBJECTIVE_TAG="gmd_${GMD_ESTIMATOR}_sigma${SIGMA_TAG}_m${GMD_NUM_SAMPLES}"
+        if [[ -n "$LEGACY_FLAG" ]]; then
+            echo "$LEGACY_FLAG is legacy-only; use --dla-objective legacy, or remove the flag for GMD." >&2
+            exit 2
+        fi
+        OBJECTIVE_TAG=gmd
         ;;
-    legacy) OBJECTIVE_TAG="beta${BETA_GEO}" ;;
+    legacy) OBJECTIVE_TAG="beta${LEGACY_BETA}" ;;
     *) echo "Unknown DLA objective: $OBJECTIVE (expected gmd or legacy)" >&2; exit 2 ;;
 esac
 if [[ -z "$SAVE_PATH" ]]; then
@@ -113,7 +110,7 @@ OPTS=(
     --log-interval 4 --mid-log-num -1 --save "$SAVE_PATH" --seed 10
     --deepspeed --deepspeed_config "${BASE_PATH}/configs/deepspeed/ds_config_zero1_bf16.json"
     --do-sample --top-k 0 --top-p 1.0 --temperature 1.0
-    --dla-objective "$OBJECTIVE" --dla-geo-weight "$BETA_GEO" --dla-eps 1e-8 --dla-chunk-size 128 --student-temp 2.0
+    --dla-eps 1e-8 --student-temp 2.0
     "${SETTING_ARGS[@]}"
 )
 

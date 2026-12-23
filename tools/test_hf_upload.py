@@ -99,18 +99,22 @@ class HfApi:
         script = "train_0.1B_1.5B_nolm.sh" if nolm else "train_0.1B_1.5B.sh"
         return subprocess.run([
             "bash", str(ROOT / "scripts/gpt2/dlakd" / script),
-            str(self.root), "2012", "2", "2.0", "8", "0.0001", "test", *extra,
+            str(self.root), "2012", "2", "8", "0.0001", "test", *extra,
         ], env=env, capture_output=True, text=True)
 
     def test_main_uses_wasd_assistant_defaults_and_distinct_path(self):
         result = self.run_launcher(self.prepare_launcher())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_gmd_chain_sigmaauto0.25_m8*"))
+        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_gmd*"))
         args = json.loads((run / "mock_train_args.json").read_text())
         def last(flag):
             return [args[i + 1] for i, value in enumerate(args) if value == flag][-1]
         self.assertEqual(last("--type"), "adaptive-amid-dlakd")
-        self.assertEqual(last("--dla-objective"), "gmd")
+        self.assertEqual(last("--batch-size"), "8")
+        self.assertEqual(last("--lr"), "0.0001")
+        self.assertNotIn("--dla-objective", args)  # Python defaults to GMD.
+        self.assertNotIn("--dla-geo-weight", args)
+        self.assertNotIn("--dla-chunk-size", args)
         self.assertEqual(last("--amid-alpha"), "-5")
         self.assertEqual(last("--amid-lam"), "0.5")
         self.assertEqual(last("--amid-div-order"), "pr")
@@ -130,60 +134,43 @@ class HfApi:
     def test_nolm_remains_standalone(self):
         result = self.run_launcher(self.prepare_launcher(), nolm=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/nolm_gmd_chain_sigmaauto0.25_m8*"))
+        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/nolm_gmd*"))
         args = json.loads((run / "mock_train_args.json").read_text())
         self.assertEqual(args[args.index("--type") + 1], "dlakd")
-        self.assertEqual(args[args.index("--dla-objective") + 1], "gmd")
         self.assertTrue(args[args.index("--model-path") + 1].endswith("checkpoints/gpt2-base"))
         for flag in ("--amid-alpha", "--amid-lam", "--student-gen", "--lm-data-dir"):
             self.assertNotIn(flag, args)
 
-    def test_legacy_objective_preserves_old_run_naming(self):
-        result = self.run_launcher(self.prepare_launcher(), "--dla-objective", "legacy")
+    def test_legacy_loss_beta_is_a_named_option(self):
+        result = self.run_launcher(self.prepare_launcher(), "--dla-objective", "legacy",
+                                   "--dla-geo-weight", "2000.0", "--dla-chunk-size", "64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_beta2.0*"))
+        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_beta2000.0*"))
         args = json.loads((run / "mock_train_args.json").read_text())
         self.assertEqual(args[args.index("--dla-objective") + 1], "legacy")
-        self.assertEqual(args[args.index("--dla-geo-weight") + 1], "2.0")
+        self.assertEqual(args[args.index("--dla-geo-weight") + 1], "2000.0")
+        self.assertEqual(args[args.index("--dla-chunk-size") + 1], "64")
 
-    def test_gmd_overrides_are_forwarded_and_named(self):
-        result = self.run_launcher(self.prepare_launcher(), "--gmd-sigma", "0.05",
-                                   "--gmd-estimator=direct", "--gmd-num-samples", "16",
-                                   "--gmd-vocab-chunk-size", "2000")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_gmd_direct_sigma0.05_m16*"))
-        args = json.loads((run / "mock_train_args.json").read_text())
-        self.assertEqual(args[args.index("--gmd-sigma") + 1], "0.05")
-        self.assertIn("--gmd-estimator=direct", args)
-        self.assertEqual(args[args.index("--gmd-num-samples") + 1], "16")
-        self.assertEqual(args[args.index("--gmd-vocab-chunk-size") + 1], "2000")
+    def test_gmd_rejects_legacy_only_flags(self):
+        env = self.prepare_launcher()
+        for extra in (("--dla-geo-weight", "0"), ("--dla-chunk-size=64",)):
+            with self.subTest(extra=extra):
+                result = self.run_launcher(env, *extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("legacy-only", result.stderr)
+                self.assertFalse((self.root / "results").exists())
 
-    def test_pipeline_wrappers_select_matching_hf_folders(self):
-        # Intercept just the inner bash commands: no setup, training or network.
-        mock_bin = self.root / "mock-bin"
-        mock_bin.mkdir()
-        mock_bash = mock_bin / "bash"
-        mock_bash.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            'print(json.dumps({"args": sys.argv[1:], "objective": os.environ["DLA_OBJECTIVE"]}))\n'
-        )
-        mock_bash.chmod(0o755)
-        for objective, custom, expected in (
-                ("gmd", "", "gpt2-xl-to-base/v5_20epochs_gmd_amid"),
-                ("legacy", "", "gpt2-xl-to-base/v4_20epochs_beta2000_amid"),
-                ("gmd", "test/new-folder", "test/new-folder")):
-            env = dict(os.environ, DLA_OBJECTIVE=objective, DLA_HF_FOLDER=custom,
-                       PATH=f"{mock_bin}:{os.environ['PATH']}")
-            for name in ("train.sh", "eval.sh"):
-                with self.subTest(objective=objective, script=name, custom=custom):
-                    result = subprocess.run(["/bin/bash", str(ROOT / "scripts/gpt2/dlakd" / name)],
-                                            cwd=self.root, env=env, text=True, capture_output=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    data = json.loads(result.stdout)
-                    self.assertEqual(data["objective"], objective)
-                    args = data["args"]
-                    self.assertEqual(args[args.index("--hf-folder") + 1], expected)
+    def test_old_positional_beta_rejected(self):
+        env = self.prepare_launcher()
+        for old_beta in ("2000.0", "2000"):
+            with self.subTest(old_beta=old_beta):
+                result = subprocess.run([
+                    "bash", str(ROOT / "scripts/gpt2/dlakd/train_0.1B_1.5B.sh"),
+                    str(self.root), "2012", "2", old_beta, "8", "0.0001", "test",
+                ], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("positional BETA_GEO argument was removed", result.stderr)
+                self.assertFalse((self.root / "results").exists())
 
     def test_upload_once_after_success(self):
         env = self.prepare_launcher()
