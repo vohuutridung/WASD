@@ -275,9 +275,9 @@ def add_wd_args(parser: argparse.ArgumentParser):
 
 
 def add_dla_args(parser: argparse.ArgumentParser):
-    group = parser.add_argument_group("dla", "Standalone DLA-KD configurations")
+    group = parser.add_argument_group("dla", "DLA-KD configurations (standalone or with AMiD)")
     group.add_argument("--dla-geo-weight", type=float, default=1.0,
-                       help="beta_geo in FKL + beta_geo * centered DLA geometry (0 = pure FKL)")
+                       help="beta_geo in FKL + beta_geo * centered DLA geometry (0 = FKL on the selected distribution)")
     group.add_argument("--dla-eps", type=float, default=1e-8,
                        help="smoothing in the geometric normalization denominator")
     group.add_argument("--dla-chunk-size", type=int, default=128,

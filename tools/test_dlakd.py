@@ -1,4 +1,4 @@
-"""CPU checks for the standalone DLA loss: python tools/test_dlakd.py."""
+"""CPU checks for standalone and AMiD DLA-KD: python tools/test_dlakd.py."""
 
 import importlib.util
 from pathlib import Path
@@ -28,17 +28,30 @@ class DLAKDTests(unittest.TestCase):
             1e-5, True, torch.randn(7, 5, dtype=torch.double),
         )
 
-    def dense_reference(self, logits, beta, temperature):
+    def dense_reference(self, logits, beta, temperature, alpha=-5., lam=0.):
         log_p = self.teacher.detach()[self.mask].log_softmax(-1)
         log_q = (logits[self.mask] / temperature).log_softmax(-1)
         p, q = log_p.exp(), log_q.exp()
-        fkl = (p * (log_p - log_q)).sum(-1).mean()
+        # Independent dense probability-space reference for AMiD.
+        if lam == 0.:
+            r, log_r = q, log_q
+        elif lam == 1.:
+            r, log_r = p, log_p
+        elif alpha >= 1.:
+            log_r = (lam * log_p + (1. - lam) * log_q).log_softmax(-1)
+            r = log_r.exp()
+        else:
+            power = (1. - alpha) / 2.
+            r = (lam * p.pow(power) + (1. - lam) * q.pow(power)).pow(1. / power)
+            r = r / r.sum(-1, keepdim=True)
+            log_r = r.log()
+        fkl = (p * (log_p - log_r)).sum(-1).mean()
         b_t = self.features.normalized_chunk(0, len(p), torch.double)
         # Explicit vocabulary signatures and pairwise squared distances.
         phi = self.features.unembedding @ b_t.transpose(1, 2)
         phi = phi - phi.mean(-1, keepdim=True)
         cost = (phi[:, :, None, :] - phi[:, None, :, :]).square().sum(-1)
-        delta = p - q
+        delta = p - r
         numerator = -0.5 * torch.einsum("ni,nij,nj->n", delta, cost, delta)
         centered = b_t - b_t.mean(1, keepdim=True)
         scale = (centered.square().sum((1, 2)) + 1e-8) * self.features.unembedding.square().sum() / p.shape[-1]
@@ -67,6 +80,94 @@ class DLAKDTests(unittest.TestCase):
         expected = F.kl_div(self.student[self.mask].log_softmax(-1), self.teacher.detach()[self.mask].softmax(-1), reduction="batchmean")
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(torch.autograd.grad(actual, self.student)[0], torch.autograd.grad(expected, self.student)[0])
+
+    def test_amid_loss_gradient_and_diagnostics(self):
+        n = int(self.mask.sum())
+        # WASD's defaults, arithmetic/geometric branches and asymmetric mixtures.
+        for alpha, lam in [(-5., .5), (-1., .2), (.5, .8), (1., .5), (2., .3)]:
+            for beta, temp in [(1., 1.), (2000., 2.)]:
+                with self.subTest(alpha=alpha, lam=lam, beta=beta, temp=temp):
+                    expected, fkl, geo = self.dense_reference(self.student, beta, temp, alpha, lam)
+                    g_fkl = torch.autograd.grad(fkl, self.student, retain_graph=True)[0] * n
+                    g_geo = torch.autograd.grad(geo, self.student, retain_graph=True)[0] * n
+                    grad = torch.autograd.grad(expected, self.student)[0]
+                    moments = torch.stack((g_fkl.new_tensor(n), g_fkl.square().sum(),
+                                           g_geo.square().sum(), (g_fkl * g_geo).sum()))
+                    for chunk in (1, 3, 100):
+                        loss, actual_fkl, actual_geo, stats = dla.dlakd(
+                            self.student, self.teacher, self.labels, self.features,
+                            beta=beta, student_temp=temp, chunk_size=chunk,
+                            amid_alpha=alpha, amid_lam=lam, return_grad_stats=True,
+                        )
+                        torch.testing.assert_close(loss, expected)
+                        torch.testing.assert_close(actual_fkl, fkl)
+                        torch.testing.assert_close(actual_geo, geo)
+                        torch.testing.assert_close(stats, moments)
+                        torch.testing.assert_close(torch.autograd.grad(loss, self.student)[0], grad)
+                        self.assertFalse(stats.requires_grad)
+        self.assertIsNone(self.teacher.grad)
+
+    def test_amid_beta_zero_no_features(self):
+        expected, fkl, _ = self.dense_reference(self.student, 0., 2., -5., .5)
+        loss, actual_fkl, geo, stats = dla.dlakd(
+            self.student, self.teacher, self.labels, beta=0., student_temp=2.,
+            amid_alpha=-5., amid_lam=.5, return_grad_stats=True,
+        )
+        torch.testing.assert_close(loss, expected)
+        torch.testing.assert_close(actual_fkl, fkl)
+        self.assertEqual(geo.item(), 0.)
+        self.assertTrue((stats[2:] == 0).all())
+        torch.testing.assert_close(torch.autograd.grad(loss, self.student)[0],
+                                   torch.autograd.grad(expected, self.student)[0])
+
+    def test_amid_endpoints(self):
+        kwargs = dict(beta=2000., student_temp=2., return_grad_stats=True)
+        original = dla.dlakd(self.student, self.teacher, self.labels, self.features, **kwargs)
+        lam_zero = dla.dlakd(self.student, self.teacher, self.labels, self.features, amid_lam=0., **kwargs)
+        for a, b in zip(original, lam_zero):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        loss, fkl, geo, stats = dla.dlakd(self.student, self.teacher, self.labels, self.features, amid_lam=1., **kwargs)
+        self.assertEqual(loss.item(), 0.)
+        self.assertEqual(fkl.item(), 0.)
+        self.assertEqual(geo.item(), 0.)
+        self.assertTrue((stats[1:] == 0).all())
+        torch.testing.assert_close(torch.autograd.grad(loss, self.student)[0], torch.zeros_like(self.student))
+
+    def test_amid_gradcheck(self):
+        self.assertTrue(torch.autograd.gradcheck(
+            lambda z: dla.dlakd(z, self.teacher, self.labels, self.features, beta=2000.,
+                                 student_temp=2., amid_alpha=-5., amid_lam=.5, chunk_size=2),
+            (self.student,), fast_mode=True,
+        ))
+
+    def test_amid_extreme_logits_mixed_precision_and_mask(self):
+        student = (self.student.detach() * 200.).to(torch.bfloat16).requires_grad_(True)
+        teacher = (self.teacher.detach() * 200.).to(torch.bfloat16)
+        loss, _, _, stats = dla.dlakd(student, teacher, self.labels, self.features,
+                                      beta=2000., amid_alpha=-5., amid_lam=.5, return_grad_stats=True)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(stats).all())
+        self.assertTrue(torch.isfinite(student.grad).all())
+        self.assertTrue((student.grad[~self.mask] == 0).all())
+        empty = torch.full_like(self.labels, -100)
+        loss, _, _, stats = dla.dlakd(student, teacher, empty, self.features,
+                                      beta=2000., amid_lam=.5, return_grad_stats=True)
+        self.assertEqual(loss.item(), 0.)
+        self.assertTrue((stats == 0).all())
+
+    def test_amid_token_masked_in_both_distributions(self):
+        student = self.student.detach().clone()
+        teacher = self.teacher.detach().clone()
+        student[..., 0] = teacher[..., 0] = -float("inf")
+        student.requires_grad_(True)
+        loss, _, _, stats = dla.dlakd(student, teacher, self.labels, self.features,
+                                      beta=2000., amid_lam=.5, return_grad_stats=True)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(stats).all())
+        self.assertTrue(torch.isfinite(student.grad).all())
+        self.assertTrue((student.grad[..., 0] == 0).all())
 
     def test_gradient_statistics_match_separate_autograd(self):
         n = int(self.mask.sum())

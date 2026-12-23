@@ -1,8 +1,8 @@
-"""Standalone DLA-KD: forward KL plus centered teacher attribution geometry.
+"""DLA-KD: forward KL plus centered teacher attribution geometry.
 
-No assistant distribution or OT solver is used. Only the teacher's residual
+Optionally use AMiD's assistant distribution in place of the student. Only the teacher's residual
 updates at supervised positions are retained; the geometry is evaluated in
-chunks without materializing a vocabulary-by-vocabulary cost or DLA matrix.
+chunks without OT or a vocabulary-by-vocabulary cost/DLA matrix.
 """
 
 from dataclasses import dataclass
@@ -120,18 +120,49 @@ def teacher_forward_with_dla(teacher, model_batch, labels):
     )
 
 
+def _assistant_log_probs(log_p, log_q, alpha, lam):
+    """AMiD mixture and derivative of log unnormalized r w.r.t. log q.
+
+    Match the assistant construction in losses.amid, including its geometric
+    branch for alpha >= 1. The log-space form avoids raising tiny probabilities
+    to powers directly. lam=0 is handled by the standalone fast path.
+    """
+    if lam == 1.0:
+        return log_p, 0.0
+    if alpha >= 1.0:
+        return F.log_softmax(lam * log_p + (1.0 - lam) * log_q, dim=-1), 1.0 - lam
+    power = 0.5 * (1.0 - alpha)
+    t1 = math.log(lam) + power * log_p
+    t2 = math.log1p(-lam) + power * log_q
+    log_mix = torch.logaddexp(t1, t2)
+    q_share = (t2 - log_mix).exp()
+    # A token masked out by both distributions has no assistant mass and
+    # contributes zero gradient (avoid the indeterminate -inf - -inf).
+    q_share.masked_fill_(torch.isneginf(log_mix), 0.0)
+    return F.log_softmax(log_mix / power, dim=-1), q_share
+
+
+def _assistant_pullback(grad, q, q_share):
+    """Pull a gradient w.r.t. assistant logits back to student z/T."""
+    grad = grad * q_share
+    return grad - q * grad.sum(dim=-1, keepdim=True)
+
+
 class _DLAKDLoss(torch.autograd.Function):
     """Exact first-order gradient, with chunk-local FP32 geometry intermediates.
 
-    For v=(q-p)W and A=B P represented as A^T=[R,d], geo=||A^T v||²/S.
+    For v=(r-p)W and A=B P represented as A^T=[R,d], geo=||A^T v||²/S.
+    r=q for standalone DLA-KD, otherwise r is the AMiD mixture.
     Its probability gradient is 2 W A A^T v/S. Apply the softmax Jacobian to
-    obtain the logit gradient, and add q-p from KL. Saving only this compact
+    obtain the assistant-logit gradient, and add r-p from KL. For AMiD,
+    apply the mixture chain rule and the student log-softmax Jacobian.
+    Saving only this compact
     supervised-position gradient avoids retaining FP32 residual matrices or
     a separate softmax/geometry autograd graph for every position chunk.
     """
 
     @staticmethod
-    def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature, collect_grad_stats):
+    def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature, collect_grad_stats, amid_alpha, amid_lam):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n = positions.numel()
@@ -167,12 +198,17 @@ class _DLAKDLoss(torch.autograd.Function):
                 log_q = F.log_softmax(flat_logits.index_select(0, idx).to(dtype) / temperature, dim=-1)
                 log_p = F.log_softmax(flat_teacher.index_select(0, idx).to(dtype), dim=-1)
                 p, q = log_p.exp(), log_q.exp()
-                # True KL (rather than cross entropy); 0 log(0/q) is zero.
-                fkl += torch.where(p > 0, p * (log_p - log_q), 0.0).sum()
-                delta = q - p
-                grad = delta
+                if amid_lam:
+                    log_r, q_share = _assistant_log_probs(log_p, log_q, amid_alpha, amid_lam)
+                    r = log_r.exp()
+                else:
+                    log_r, r, q_share = log_q, q, None
+                # True KL (rather than cross entropy); 0 log(0/r) is zero.
+                fkl += torch.where(p > 0, p * (log_p - log_r), 0.0).sum()
+                delta = r - p
+                grad = _assistant_pullback(delta, q, q_share) if amid_lam else delta
                 if collect_grad_stats:
-                    grad_stats[1] += torch.linalg.vector_norm(delta).square()
+                    grad_stats[1] += torch.linalg.vector_norm(grad).square()
                 if beta:
                     # Center along the residual-component axis, independently
                     # for every supervised context. No VxR or VxV tensor.
@@ -184,15 +220,25 @@ class _DLAKDLoss(torch.autograd.Function):
                     g = torch.bmm(a, v.unsqueeze(-1)).squeeze(-1)
                     geo += (g.square().sum(dim=-1) / scale).sum()
                     grad_v = 2.0 * torch.bmm(g.unsqueeze(1), a).squeeze(1) / scale[:, None]
-                    grad_q = grad_v @ weight.T
-                    grad_q = grad_q - (q * grad_q).sum(dim=-1, keepdim=True)
-                    if collect_grad_stats:
-                        geo_grad = q * grad_q
-                        grad_stats[2] += torch.linalg.vector_norm(geo_grad).square()
-                        grad_stats[3] += torch.dot(delta.flatten(), geo_grad.flatten())
+                    grad_r = grad_v @ weight.T
+                    grad_r = grad_r - (r * grad_r).sum(dim=-1, keepdim=True)
+                    if amid_lam:
+                        geo_grad = _assistant_pullback(r * grad_r, q, q_share)
+                        if collect_grad_stats:
+                            grad_stats[2] += torch.linalg.vector_norm(geo_grad).square()
+                            grad_stats[3] += torch.dot(grad.flatten(), geo_grad.flatten())
+                        grad = grad + beta * geo_grad
                         del geo_grad
-                    grad = grad + beta * q * grad_q
+                    else:
+                        # Preserve the standalone arithmetic and fast path.
+                        if collect_grad_stats:
+                            geo_grad = q * grad_r
+                            grad_stats[2] += torch.linalg.vector_norm(geo_grad).square()
+                            grad_stats[3] += torch.dot(grad.flatten(), geo_grad.flatten())
+                            del geo_grad
+                        grad = grad + beta * q * grad_r
                 gradient[start:end] = grad / (max(n, 1) * temperature)
+                del log_p, log_q, log_r, p, q, r, q_share, delta, grad
 
         fkl = fkl / max(n, 1)
         geo = geo / max(n, 1)
@@ -213,15 +259,17 @@ class _DLAKDLoss(torch.autograd.Function):
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(start + ctx.chunk_size, positions.numel())
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return result, None, None, None, None, None, None, None, None
+        return result, None, None, None, None, None, None, None, None, None, None
 
 
 def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
-          chunk_size=128, student_temp=1.0, return_components=False, return_grad_stats=False):
-    """Mean FKL(p,q) + beta * normalized centered DLA-MMD(p,q).
+          chunk_size=128, student_temp=1.0, return_components=False, return_grad_stats=False,
+          amid_alpha=-5.0, amid_lam=0.0):
+    """Mean FKL(p,r) + beta * normalized centered DLA-MMD(p,r).
 
-    ``features`` must be collected in the order of non-ignored labels. Beta=0
-    is pure FKL and does not require attribution hooks. The optional component
+    r=q when amid_lam=0 (default); otherwise use the differentiable AMiD
+    assistant distribution. ``features`` must be collected in the order of
+    non-ignored labels. Beta=0 is FKL(p,r) without attribution hooks. The optional component
     values are detached logging scalars; only the combined loss is differentiable.
     ``return_grad_stats`` returns (total, fkl, geo, stats), where stats contains
     the token count, squared gradient norms and dot product summed over tokens.
@@ -233,13 +281,16 @@ def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
         raise ValueError("DLA-KD requires finite beta >= 0, eps > 0, and chunk_size > 0")
     if not math.isfinite(student_temp) or student_temp <= 0:
         raise ValueError("student_temp must be finite and positive")
+    if not math.isfinite(amid_alpha) or not math.isfinite(amid_lam) or not 0.0 <= amid_lam <= 1.0:
+        raise ValueError("DLA-KD requires finite AMiD alpha and lambda in [0, 1]")
     if beta:
         if features is None:
             raise ValueError("DLA features are required when beta > 0")
         if features.unembedding.shape != (logits.shape[-1], features.final_residual.shape[-1]):
             raise ValueError("DLA unembedding shape does not match teacher logits and hidden size")
     total, fkl, geo, stats = _DLAKDLoss.apply(
-        logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp, return_grad_stats
+        logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp, return_grad_stats,
+        amid_alpha, amid_lam
     )
     if return_grad_stats:
         return total, fkl, geo, stats

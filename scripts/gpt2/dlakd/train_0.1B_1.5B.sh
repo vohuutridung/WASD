@@ -17,8 +17,10 @@ DATA_DIR="${BASE_PATH}/processed_data/dolly/full/gpt2/"
 case "$SETTING" in
     main)
         CKPT="${BASE_PATH}/results/gpt2/train/init/${CKPT_NAME}"
+        RUN_PREFIX=main_amid
         SETTING_ARGS=(
-            --type adaptive-dlakd
+            --type adaptive-amid-dlakd
+            --amid-alpha -5 --amid-lam 0.5 --amid-div-order pr
             --lm-data-dir "${BASE_PATH}/processed_data/openwebtext/gpt2/512/10M/"
             --student-gen --gen-num-beams 1 --gen-top-p 1.0
             --init-threshold 0.0 --loss-eps 0.1 --capacity 1000
@@ -26,12 +28,13 @@ case "$SETTING" in
         ;;
     nolm)
         CKPT="${BASE_PATH}/checkpoints/${CKPT_NAME}"
+        RUN_PREFIX=nolm
         SETTING_ARGS=(--type dlakd)
         ;;
     *) echo "Unknown DLA_SETTING: $SETTING (expected main or nolm)" >&2; exit 2 ;;
 esac
 
-SAVE_PATH="${BASE_PATH}/results/gpt2/train/0.1B_1.5B#dlakd/${SETTING}_beta${BETA_GEO}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
+SAVE_PATH="${BASE_PATH}/results/gpt2/train/0.1B_1.5B#dlakd/${RUN_PREFIX}_beta${BETA_GEO}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
 
 # Launcher-only options: upload once, after all torchrun workers finish.
 # HF authentication is handled by huggingface_hub (HF_TOKEN or cached login).

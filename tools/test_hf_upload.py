@@ -63,6 +63,8 @@ assert "--hf-repo-id" not in args
 if os.environ.get("FAIL_TRAIN"):
     sys.exit(42)
 run = Path(args[args.index("--save") + 1])
+run.mkdir(parents=True, exist_ok=True)
+(run / "mock_train_args.json").write_text(json.dumps(args))
 for step in [100, 200]:
     p = run / str(step)
     p.mkdir(parents=True, exist_ok=True)
@@ -93,11 +95,46 @@ class HfApi:
         return dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                     MOCK_HF_CALLS=str(self.root / "hf_calls.jsonl"))
 
-    def run_launcher(self, env, *extra):
+    def run_launcher(self, env, *extra, nolm=False):
+        script = "train_0.1B_1.5B_nolm.sh" if nolm else "train_0.1B_1.5B.sh"
         return subprocess.run([
-            "bash", str(ROOT / "scripts/gpt2/dlakd/train_0.1B_1.5B.sh"),
+            "bash", str(ROOT / "scripts/gpt2/dlakd" / script),
             str(self.root), "2012", "2", "2.0", "8", "0.0001", "test", *extra,
         ], env=env, capture_output=True, text=True)
+
+    def test_main_uses_wasd_assistant_defaults_and_distinct_path(self):
+        result = self.run_launcher(self.prepare_launcher())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/main_amid_beta*"))
+        args = json.loads((run / "mock_train_args.json").read_text())
+        def last(flag):
+            return [args[i + 1] for i, value in enumerate(args) if value == flag][-1]
+        self.assertEqual(last("--type"), "adaptive-amid-dlakd")
+        self.assertEqual(last("--amid-alpha"), "-5")
+        self.assertEqual(last("--amid-lam"), "0.5")
+        self.assertEqual(last("--amid-div-order"), "pr")
+        self.assertIn("--student-gen", args)
+        self.assertIn("--lm-data-dir", args)
+        self.assertTrue(last("--model-path").endswith("results/gpt2/train/init/gpt2-base"))
+
+    def test_main_assistant_parameters_can_be_overridden(self):
+        run = self.root / "override"
+        result = self.run_launcher(self.prepare_launcher(), "--save", str(run),
+                                   "--amid-alpha", "-3", "--amid-lam", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = json.loads((run / "mock_train_args.json").read_text())
+        self.assertEqual([args[i + 1] for i, x in enumerate(args) if x == "--amid-alpha"][-1], "-3")
+        self.assertEqual([args[i + 1] for i, x in enumerate(args) if x == "--amid-lam"][-1], "0")
+
+    def test_nolm_remains_standalone(self):
+        result = self.run_launcher(self.prepare_launcher(), nolm=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run = next(self.root.glob("results/gpt2/train/0.1B_1.5B#dlakd/nolm_beta*"))
+        args = json.loads((run / "mock_train_args.json").read_text())
+        self.assertEqual(args[args.index("--type") + 1], "dlakd")
+        self.assertTrue(args[args.index("--model-path") + 1].endswith("checkpoints/gpt2-base"))
+        for flag in ("--amid-alpha", "--amid-lam", "--student-gen", "--lm-data-dir"):
+            self.assertNotIn(flag, args)
 
     def test_upload_once_after_success(self):
         env = self.prepare_launcher()

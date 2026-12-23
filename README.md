@@ -155,10 +155,10 @@ Extra arguments are appended as the last (quoted) argument of the script, e.g. t
 bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ./ 2012 1 -5 0.5 32 0.0001 abl_wass "--amid-div-name wass"
 ```
 
-## Standalone DLA-KD (experimental)
+## DLA-KD (experimental)
 
-The `dlakd` branch also provides an independent distillation objective, without
-AMiD, Sinkhorn iterations, or a static token-cost matrix. At each supervised
+The `dlakd` branch provides an independent distillation objective, usable
+with or without AMiD and without Sinkhorn iterations or a static token-cost matrix. At each supervised
 next-token position, let `p` and `q` be the teacher and student softmax
 distributions. `B` contains the teacher's embedding/initial residual,
 attention updates, and MLP updates after applying the frozen final normalization
@@ -197,10 +197,9 @@ bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 100 8 0.0001 beta100 -
 ```
 
 `--type dlakd` selects the standalone objective. `--dla-geo-weight` defaults to
-1, `--dla-eps` to `1e-8`, and `--dla-chunk-size` to 128. The default student
-temperature is 1, matching the mathematical objective. For an apples-to-apples
-comparison with the existing WASD script (which defaults to student temperature
-2), explicitly use `--student-temp 2` for both methods. Geometry weight still
+1, `--dla-eps` to `1e-8`, and `--dla-chunk-size` to 128. Both GPT-2 DLA-KD
+launchers default to student temperature 2, matching the existing WASD script.
+Use `--student-temp 1` to reproduce the earlier temperature-1 setting. Geometry weight still
 needs validation: the normalization can make its magnitude substantially smaller
 than KL. Logs include `dla_fkl`, `dla_geo`, and `dla_weighted_geo`. The reported
 FKL is the true KL, unlike the legacy `forward_kl` implementation, which reports
@@ -231,7 +230,7 @@ batch mean reduction. Sums of squared norms and dot products are pooled across
 all ranks and microbatches before computing ratios/cosine, avoiding an average
 of per-batch ratios. The raw sums, token count, overall training and KD losses,
 beta, learning rate, epoch, step counters, world size, student temperature,
-KD ratio, and accumulation settings are also stored for
+KD ratio, DLA target, AMiD alpha/lambda, and accumulation settings are also stored for
 offline analysis. These are **not** parameter gradients; auxiliary LM loss,
 backpropagation through the student network, gradient accumulation/averaging,
 AMP scaling and clipping are not included. The statistics reuse the analytic
@@ -241,9 +240,36 @@ When HF checkpoint publication is enabled, these diagnostics are included
 alongside the selected checkpoint, so they survive deletion of the training
 instance.
 
-Optionally, `train_0.1B_1.5B.sh` (without `_nolm`) uses the repository's original
-main training setup with student rollouts and OpenWebText auxiliary LM loss,
-selecting `--type adaptive-dlakd` instead of AMiD. Batch size 8 is deliberately
+### Main setting: DLA-KD with AMiD
+
+`train_0.1B_1.5B.sh` (without `_nolm`) uses the original main training setup
+with student SFT initialization, adaptive student rollouts, replay buffer and
+OpenWebText auxiliary LM loss. It selects `--type adaptive-amid-dlakd`, using
+WASD's assistant-distribution defaults `--amid-alpha -5 --amid-lam 0.5`
+and order `pr`. For alpha < 1, the assistant is the normalized power mean:
+
+```
+a = (1 - alpha) / 2
+r(v) ∝ [lambda * p(v)^a + (1 - lambda) * q(v)^a]^(1/a)
+L_KD = FKL(p, r) + beta_geo * ||P Bᵀ Wᵀ (p - r)||² / S
+```
+
+For alpha >= 1 the assistant follows the repo's AMiD geometric-mean branch.
+Both loss terms differentiate through `r` to the student logits; the teacher
+remains frozen. Only the comparison distribution changes, not the DLA
+geometry/normalization or the auxiliary LM loss. No WASD sparse cost matrix
+or Sinkhorn solver is used. Beta=0 in main is AMiD FKL(p,r), rather than
+ordinary FKL(p,q). Pass `--amid-lam 0` to reproduce the previous main pipeline
+without the mixture, or override alpha/lambda using the existing AMiD flags.
+Main checkpoints now use `main_amid_...` run names to avoid reusing the old
+standalone `main_...` run paths. The `_nolm` launcher remains standalone.
+
+```bash
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 2000 16 0.0001 amid_pilot \
+  --gradient-accumulation-steps 2 --amid-alpha -5 --amid-lam 0.5
+```
+
+Batch size 8 is deliberately
 conservative because storing residual updates at supervised positions still has
 a memory cost. Chunking limits FP32 intermediates, not the stored teacher
 components or vocabulary-sized student gradients. Actual training speed and
@@ -308,7 +334,7 @@ preserved; retry without training again:
 
 ```bash
 python tools/upload_best_ckpt.py \
-  'results/gpt2/train/0.1B_1.5B#dlakd/main_beta2.0_bs8_lr0.0001_pilot' \
+  'results/gpt2/train/0.1B_1.5B#dlakd/main_amid_beta2.0_bs8_lr0.0001_pilot' \
   --repo-id username/dlakd-gpt2-pilot --hf-folder gpt2-xl-to-base/beta2
 ```
 

@@ -275,6 +275,8 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
             logits, teacher_logits, labels, features,
             beta=args.dla_geo_weight, eps=args.dla_eps,
             chunk_size=args.dla_chunk_size, student_temp=args.student_temp,
+            amid_alpha=args.amid_alpha,
+            amid_lam=args.amid_lam if "amid" in args.type else 0.0,
             return_grad_stats=loss_details is not None,
             return_components=True,
         )
@@ -354,6 +356,16 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     use_dlakd = "dlakd" in args.type
     if use_dlakd and teacher_model is None:
         raise ValueError("DLA-KD requires --teacher-model-path")
+    use_dla_amid = use_dlakd and "amid" in args.type
+    if use_dla_amid and args.amid_div_order != "pr":
+        raise ValueError("DLA-KD + AMiD supports only --amid-div-order pr")
+    if use_dla_amid and (not math.isfinite(args.amid_alpha) or not math.isfinite(args.amid_lam)
+                         or not 0.0 <= args.amid_lam <= 1.0):
+        raise ValueError("DLA-KD + AMiD requires finite alpha and lambda in [0, 1]")
+    if use_dlakd:
+        print_rank(f"DLA-KD target: {'AMiD assistant' if use_dla_amid else 'student'}; "
+                   f"alpha={args.amid_alpha if use_dla_amid else 'n/a'}, "
+                   f"lambda={args.amid_lam if use_dla_amid else 0.0}")
 
     # print_inspect(model, '*')
     if args.model_parallel:
@@ -399,6 +411,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             gradient_accumulation_steps=args.gradient_accumulation_steps,
             student_temp=args.student_temp,
             kd_ratio=args.kd_ratio,
+            dla_target="amid" if use_dla_amid else "student",
+            amid_alpha=args.amid_alpha if use_dla_amid else None,
+            amid_lam=args.amid_lam if use_dla_amid else 0.0,
             train_loss=total_loss / dla_window.micro_batches,
             kd_loss=total_distil_loss / dla_window.micro_batches,
             partial_window=partial,
