@@ -1,0 +1,287 @@
+"""CPU reference checks for GMD, without importing the DeepSpeed training stack."""
+import importlib
+import math
+from pathlib import Path
+import sys
+import types
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+pkg = types.ModuleType("_dla_gmd_test")
+pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "distillm")]
+sys.modules[pkg.__name__] = pkg
+dla = importlib.import_module("_dla_gmd_test.dlakd")
+gmd = importlib.import_module("_dla_gmd_test.dla_gmd")
+torch.set_num_threads(2)
+
+
+class GMDTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(19)
+        self.labels = torch.tensor([[1, -100, 3], [0, 2, -100]])
+        self.mask = self.labels.ne(-100)
+        self.logits = torch.randn(2, 3, 7, dtype=torch.double, requires_grad=True)
+        self.teacher = torch.randn(2, 3, 7, dtype=torch.double, requires_grad=True)
+        components = tuple(torch.randn(4, 5, dtype=torch.double, requires_grad=True) for _ in range(5))
+        self.features = dla.DLAFeatures(
+            components, torch.stack(components).sum(0), torch.rand(5, dtype=torch.double),
+            1e-5, True, torch.randn(7, 5, dtype=torch.double, requires_grad=True),
+        )
+        self.m = 8
+        p = self.teacher.detach()[self.mask].softmax(-1)
+        self.samples = (torch.multinomial(p, self.m, replacement=True),
+                        torch.randn(4, self.m, 5, dtype=torch.double))
+
+    def reference(self, logits, sigma, estimator, temperature=1., alpha=-5., lam=0., samples=None):
+        """Independent dense direct-distance/autograd reference."""
+        log_p = self.teacher.detach()[self.mask].log_softmax(-1)
+        log_q = (logits[self.mask] / temperature).log_softmax(-1)
+        if lam == 0.:
+            log_r = log_q
+        elif lam == 1.:
+            log_r = log_p + logits[self.mask] * 0.
+        elif alpha >= 1.:
+            log_r = (lam * log_p + (1-lam) * log_q).log_softmax(-1)
+        else:
+            power = (1-alpha) / 2.
+            r = (lam * log_p.exp().pow(power) + (1-lam) * log_q.exp().pow(power)).pow(1/power)
+            log_r = (r / r.sum(-1, keepdim=True)).log()
+        b = self.features.normalized_chunk(0, int(self.mask.sum()), torch.double).detach()
+        centered = b - b.mean(1, keepdim=True)
+        w = self.features.unembedding.detach()
+        scale = (centered.square().sum((1, 2)) + 1e-8) * w.square().sum() / w.shape[0]
+        phi = (w @ centered.transpose(1, 2)) / scale.sqrt()[:, None, None]
+        indices, noise = self.samples if samples is None else samples
+        z = phi.gather(1, indices[..., None].expand(-1, -1, phi.shape[-1])) + sigma*noise
+        k = -(z[:, :, None, :] - phi[:, None, :, :]).square().sum(-1)/(2*sigma**2)
+        log_joint_p, log_joint_r = log_p[:, None, :] + k, log_r[:, None, :] + k
+        log_P, log_Q = log_joint_p.logsumexp(-1), log_joint_r.logsumexp(-1)
+        if estimator == "direct":
+            return (log_P-log_Q).mean()
+        log_post_p = log_joint_p - log_P.unsqueeze(-1)
+        log_post_r = log_joint_r - log_Q.unsqueeze(-1)
+        return (log_p.exp()*(log_p-log_r)).sum(-1).mean() - (
+            log_post_p.exp()*(log_post_p-log_post_r)).sum(-1).mean()
+
+    def loss(self, **kwargs):
+        opts = dict(sigma=0.1, num_samples=self.m, fixed_samples=self.samples)
+        opts.update(kwargs)
+        return gmd.dla_gmd(self.logits, self.teacher, self.labels, self.features, **opts)
+
+    def test_dense_value_and_gradient_context_and_vocab_chunks(self):
+        for estimator in ("chain", "direct"):
+            for sigma in (0.005, 0.1, 0.8):
+                for temperature, alpha, lam in ((1., -5., 0.), (2., -5., .5), (2., 1., .3), (2., -5., 1.)):
+                    expected = self.reference(self.logits, sigma, estimator, temperature, alpha, lam)
+                    expected_grad = torch.autograd.grad(expected, self.logits)[0]
+                    for c, v in ((1, 0), (3, 2), (20, 20), (2, 1)):
+                        with self.subTest(estimator=estimator, sigma=sigma, lam=lam, c=c, v=v):
+                            actual, stats = self.loss(sigma=sigma, estimator=estimator, student_temp=temperature,
+                                                      amid_alpha=alpha, amid_lam=lam, context_chunk=c,
+                                                      vocab_chunk=v, return_stats=True)
+                            torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                            actual_grad = torch.autograd.grad(actual, self.logits)[0]
+                            torch.testing.assert_close(actual_grad, expected_grad, atol=2e-9, rtol=2e-8)
+                            self.assertEqual(stats[0].item(), 4)
+                            torch.testing.assert_close(stats[1]/4, actual)
+                            torch.testing.assert_close(stats[9], (actual_grad*4).square().sum())
+                            self.assertTrue((actual_grad[~self.mask] == 0).all())
+                            self.assertFalse(stats.requires_grad)
+        self.assertIsNone(self.teacher.grad)
+        self.assertIsNone(self.features.unembedding.grad)
+
+    def test_gradcheck_with_fixed_samples(self):
+        fn = lambda logits: gmd.dla_gmd(
+            logits, self.teacher, self.labels, self.features, sigma=.15,
+            num_samples=self.m, fixed_samples=self.samples, student_temp=2.,
+            amid_lam=.5, vocab_chunk=3,
+        )
+        self.assertTrue(torch.autograd.gradcheck(fn, (self.logits,), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_chain_zero_at_equal_distributions(self):
+        self.logits = (self.teacher.detach()*2).requires_grad_()
+        for lam in (0., .5, 1.):
+            loss = self.loss(student_temp=2., amid_lam=lam)
+            torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-13, rtol=0)
+            grad, = torch.autograd.grad(loss, self.logits)
+            torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-13, rtol=0)
+
+    def test_small_sigma_chain_matches_discrete_fkl(self):
+        actual = self.loss(sigma=1e-5)
+        lp = self.teacher.detach()[self.mask].log_softmax(-1)
+        lq = self.logits[self.mask].log_softmax(-1)
+        expected = (lp.exp()*(lp-lq)).sum(-1).mean()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, self.logits)[0],
+                                   torch.autograd.grad(expected, self.logits)[0])
+
+    def test_one_hot_disjoint_support_uses_direct_estimator(self):
+        # The antithetic samples integrate the Gaussian KL's linear noise term exactly.
+        teacher = torch.full_like(self.teacher, -torch.inf).detach()
+        student = torch.full_like(self.logits, -torch.inf).detach()
+        teacher[..., 0] = 0
+        student[..., 1] = 0
+        student.requires_grad_()
+        indices = torch.zeros(4, self.m, dtype=torch.long)
+        noise_half = self.samples[1][:, :self.m//2]
+        noise = torch.cat((noise_half, -noise_half), dim=1)
+        sigma = .1
+        a = self.features.normalized_chunk(0, 4, torch.double).detach()
+        a = a-a.mean(1, keepdim=True)
+        w = self.features.unembedding.detach()
+        scale = (a.square().sum((1,2))+1e-8)*w.square().sum()/w.shape[0]
+        delta = ((w[0]-w[1]) @ a.transpose(1,2))/scale.sqrt()[:, None]
+        expected = delta.square().sum(-1).mean()/(2*sigma**2)
+        actual, stats = gmd.dla_gmd(student, teacher, self.labels, self.features,
+                                  sigma=sigma, fixed_samples=(indices, noise), num_samples=self.m,
+                                  return_stats=True, vocab_chunk=3)
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(stats[8].item(), 4)
+        self.assertTrue(torch.isfinite(torch.autograd.grad(actual, student)[0]).all())
+
+    def test_empty_and_zero_geometry(self):
+        empty = torch.full_like(self.labels, -100)
+        f = self.features
+        features = dla.DLAFeatures(tuple(x[:0] for x in f.components), f.final_residual[:0],
+                                   f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        loss, stats = gmd.dla_gmd(self.logits, self.teacher, empty, features, sigma=.1, return_stats=True)
+        self.assertEqual(loss.item(), 0.)
+        self.assertEqual(stats.sum().item(), 0.)
+        self.assertTrue((torch.autograd.grad(loss, self.logits)[0] == 0).all())
+        degenerate = dla.DLAFeatures(tuple(torch.zeros_like(x) for x in f.components),
+                                     f.final_residual, f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        loss = gmd.dla_gmd(self.logits, self.teacher, self.labels, degenerate, sigma=.1,
+                           num_samples=self.m, fixed_samples=self.samples)
+        torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-13, rtol=0)
+        torch.testing.assert_close(torch.autograd.grad(loss, self.logits)[0], torch.zeros_like(self.logits),
+                                   atol=1e-13, rtol=0)
+
+    def test_mixed_precision_finite_and_teacher_detached(self):
+        self.logits = self.logits.detach().to(torch.bfloat16).requires_grad_()
+        self.teacher = self.teacher.detach().to(torch.bfloat16).requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = self.loss(estimator="chain", vocab_chunk=2, student_temp=2., amid_lam=.5)
+        self.assertEqual(loss.dtype, torch.float32)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(self.logits.grad).all())
+        self.assertIsNone(self.teacher.grad)
+        self.assertTrue(all(x.grad is None for x in self.features.components))
+
+    def test_calibration_fixed_and_dedicated_rng(self):
+        state = gmd.GMDState(sigma_scale=.25, seed=7)
+        sigma = state.resolve(self.teacher, self.labels, self.features, 1e-8)
+        self.assertGreater(sigma, 0.)
+        self.assertEqual(state.source, "calibrated")
+        self.assertAlmostEqual(sigma, state.median_distance*.25)
+        self.assertEqual(state.resolve(self.teacher*0, self.labels, self.features, 1e-8), sigma)
+        before = torch.random.get_rng_state().clone()
+        gen = state.rng(self.logits.device)
+        self.assertIs(gen, state.rng(self.logits.device))
+        loss = gmd.dla_gmd(self.logits, self.teacher, self.labels, self.features,
+                           sigma=sigma, generator=gen)
+        self.assertTrue(torch.isfinite(loss))
+        torch.testing.assert_close(torch.random.get_rng_state(), before)
+        fixed = gmd.GMDState(.2)
+        self.assertEqual(fixed.resolve(None, None, None, 1e-8), .2)
+
+    def test_mixture_geometry_and_large_bandwidth_limit(self):
+        # Numeric quadrature in one dimension independently verifies nonnegativity,
+        # matching more than the first moment, geometry-awareness, and the limit.
+        def mixture_kl(p, q, centers, sigma):
+            bound = centers.abs().max().item() + 12*sigma
+            z = torch.linspace(-bound, bound, 24001, dtype=torch.double)
+            k = -.5*((z[:, None]-centers)/sigma).square() - math.log(sigma*math.sqrt(2*math.pi))
+            lp, lq = (p.log() + k).logsumexp(-1), (q.log() + k).logsumexp(-1)
+            return torch.trapezoid(lp.exp()*(lp-lq), z)
+        centers = torch.tensor([-1., 0., 1.], dtype=torch.double)
+        p = torch.tensor([.5, 0., .5], dtype=torch.double)
+        q = torch.tensor([0., 1., 0.], dtype=torch.double)
+        self.assertEqual((p*centers).sum().item(), (q*centers).sum().item())
+        self.assertGreater(mixture_kl(p, q, centers, .3).item(), .1)
+        p = torch.tensor([1., 0., 0.], dtype=torch.double)
+        self.assertLess(mixture_kl(p, q, centers, .5), mixture_kl(p, torch.tensor([0., 0., 1.], dtype=torch.double), centers, .5))
+        p = torch.tensor([.6, .3, .1], dtype=torch.double)
+        q = torch.tensor([.2, .3, .5], dtype=torch.double)
+        target = ((p-q)*centers).sum().square()
+        sigma = 20.
+        torch.testing.assert_close(2*sigma**2*mixture_kl(p, q, centers, sigma), target, atol=1e-4, rtol=2e-3)
+        discrete = (p*(p.log()-q.log())).sum()
+        smoothed = [mixture_kl(p, q, centers, width) for width in (.05, .2, 1., 20.)]
+        torch.testing.assert_close(smoothed[0], discrete, atol=1e-8, rtol=1e-8)
+        self.assertTrue(all(a >= b >= 0 for a, b in zip(smoothed, smoothed[1:])))
+
+    def test_chain_estimator_reduces_small_sigma_sampling_noise(self):
+        p = torch.tensor([.5, .3, .2], dtype=torch.double).expand(512, -1)
+        q = torch.tensor([.2, .3, .5], dtype=torch.double).expand_as(p)
+        centers = torch.tensor([0., 1., 2.], dtype=torch.double)
+        sigma = .05
+        def estimate(m, method):
+            gen = torch.Generator().manual_seed(42)
+            v = torch.multinomial(p, m, replacement=True, generator=gen)
+            z = centers[v] + sigma*torch.randn(v.shape, dtype=torch.double, generator=gen)
+            k = -.5*((z[..., None]-centers)/sigma).square()
+            loss, grad, _ = gmd._estimate(p.log(), q.log(), lambda: iter([(0, k)]), method)
+            return loss.var().item(), grad.var(0).sum().item()
+        direct4, direct_grad4 = estimate(4, "direct")
+        direct16, direct_grad16 = estimate(16, "direct")
+        chain4, chain_grad4 = estimate(4, "chain")
+        self.assertLess(direct16, direct4)
+        self.assertLess(direct_grad16, direct_grad4)
+        self.assertLess(chain4, direct4*0.01)
+        self.assertLess(chain_grad4, direct_grad4*0.01)
+
+    def test_tiny_gpt2_teacher_student_training_step(self):
+        from transformers import GPT2Config, GPT2LMHeadModel
+        teacher = GPT2LMHeadModel(GPT2Config(vocab_size=23, n_embd=16, n_layer=2,
+                                            n_head=2, n_positions=16, bos_token_id=0, eos_token_id=1))
+        student = GPT2LMHeadModel(GPT2Config(vocab_size=23, n_embd=8, n_layer=1,
+                                            n_head=2, n_positions=16, bos_token_id=0, eos_token_id=1))
+        inputs = {"input_ids": torch.randint(0, 23, (2, 5))}
+        labels = inputs["input_ids"].clone()
+        labels[:, :2] = -100
+        teacher_logits, features = dla.teacher_forward_with_dla(teacher, inputs, labels)
+        state = gmd.GMDState(seed=42)
+        sigma = state.resolve(teacher_logits, labels, features, 1e-8)
+        optimizer = torch.optim.SGD(student.parameters(), lr=.01)
+        before = student.get_output_embeddings().weight.detach().clone()
+        loss = gmd.dla_gmd(student(**inputs, use_cache=False).logits, teacher_logits, labels,
+                           features, sigma=sigma, context_chunk=2, student_temp=2.,
+                           amid_lam=.5, generator=state.rng(teacher_logits.device))
+        loss.backward()
+        optimizer.step()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(all(param.grad is None for param in teacher.parameters()))
+        self.assertFalse(torch.equal(before, student.get_output_embeddings().weight))
+        self.assertTrue(all(not m._forward_hooks and not m._forward_pre_hooks for m in teacher.modules()))
+
+    def test_calibration_pools_other_ranks_with_empty_local_batch(self):
+        from unittest.mock import patch
+        labels = torch.full_like(self.labels, -100)
+        f = self.features
+        features = dla.DLAFeatures(tuple(x[:0] for x in f.components), f.final_residual[:0],
+                                   f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        state = gmd.GMDState(sigma_scale=.25)
+        def fake_all_gather(gathered, local):
+            gathered[0].copy_(local)
+            gathered[1].copy_(local)
+            gathered[1][:3] = torch.tensor([.2, .4, .6])
+        with patch.object(gmd.dist, "is_initialized", return_value=True), \
+                patch.object(gmd.dist, "get_world_size", return_value=2), \
+                patch.object(gmd.dist, "all_gather", side_effect=fake_all_gather):
+            sigma = state.resolve(self.teacher, labels, features, 1e-8)
+        self.assertAlmostEqual(sigma, .1, places=6)
+        self.assertEqual(state.source, "calibrated")
+
+    def test_invalid_parameters(self):
+        for kwargs in ({"sigma": 0.}, {"num_samples": 0}, {"student_temp": 0.},
+                       {"context_chunk": 0}, {"vocab_chunk": -1}, {"estimator": "bad"},
+                       {"amid_lam": 1.1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.loss(**kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

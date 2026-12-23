@@ -65,3 +65,43 @@ class DLAWindow:
         }
         # JSON null for undefined or non-finite diagnostics, not nonstandard NaN.
         return {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in metrics.items()}
+
+
+class GMDWindow:
+    """Token-weighted GMD diagnostics, with rank-reduced sufficient statistics."""
+
+    def __init__(self, num_samples):
+        self.num_samples = num_samples
+        self.micro_batches = 0
+        self.sums = [0.0] * 10
+        self.sigma_min = math.inf
+        self.sigma_max = -math.inf
+
+    def add(self, stats, sigma):
+        self.micro_batches += 1
+        self.sums = [a + b for a, b in zip(self.sums, stats)]
+        self.sigma_min = min(self.sigma_min, sigma)
+        self.sigma_max = max(self.sigma_max, sigma)
+
+    def summary(self):
+        if not self.micro_batches:
+            raise ValueError("Cannot summarize an empty GMD logging window")
+        n, loss, direct, fkl, posterior, var, direct_var, neg, fallback, grad_sq = self.sums
+        def mean(value):
+            return value / n if n else None
+        metrics = {
+            "micro_batches_per_rank": self.micro_batches,
+            "supervised_tokens": int(n),
+            "gmd_loss": mean(loss),
+            "gmd_direct_mc": mean(direct),
+            "gmd_discrete_fkl": mean(fkl),
+            "gmd_posterior_kl": mean(posterior),
+            "gmd_mc_variance": mean(var) if self.num_samples > 1 else None,
+            "gmd_direct_mc_variance": mean(direct_var) if self.num_samples > 1 else None,
+            "gmd_negative_fraction": mean(neg),
+            "gmd_support_mismatch_contexts": int(fallback),
+            "gmd_grad_kd_rms": math.sqrt(max(0., grad_sq) / n) if n and math.isfinite(grad_sq) else None,
+            "gmd_sigma_min": self.sigma_min,
+            "gmd_sigma_max": self.sigma_max,
+        }
+        return {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in metrics.items()}

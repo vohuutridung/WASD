@@ -276,6 +276,20 @@ def add_wd_args(parser: argparse.ArgumentParser):
 
 def add_dla_args(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("dla", "DLA-KD configurations (standalone or with AMiD)")
+    group.add_argument("--dla-objective", choices=["gmd", "legacy"], default="gmd",
+                       help="DLA distillation objective (legacy = FKL + beta_geo * MMD)")
+    group.add_argument("--gmd-estimator", choices=["chain", "direct"], default="chain",
+                       help="KL chain-rule variance reduction or direct Monte Carlo estimate")
+    group.add_argument("--gmd-sigma", type=float, default=None,
+                       help="fixed Gaussian bandwidth (default: calibrate on the first informative batch)")
+    group.add_argument("--gmd-sigma-scale", type=float, default=0.25,
+                       help="multiply the calibrated median top-token DLA distance by this factor")
+    group.add_argument("--gmd-num-samples", type=int, default=8,
+                       help="teacher Gaussian-mixture samples per supervised position")
+    group.add_argument("--gmd-context-chunk-size", type=int, default=8,
+                       help="supervised positions per FP32 GMD chunk")
+    group.add_argument("--gmd-vocab-chunk-size", type=int, default=0,
+                       help="tokens per vocabulary chunk (0 = full vocabulary fast path; no truncation)")
     group.add_argument("--dla-geo-weight", type=float, default=1.0,
                        help="beta_geo in FKL + beta_geo * centered DLA geometry (0 = FKL on the selected distribution)")
     group.add_argument("--dla-eps", type=float, default=1e-8,

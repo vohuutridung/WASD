@@ -40,7 +40,8 @@ from distillm import forward_kl, reverse_kl, js_distance, tv_distance, ab_div, A
 from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
 from distillm.dlakd import dlakd, teacher_forward_with_dla
-from distillm.dla_metrics import DLAWindow
+from distillm.dla_gmd import dla_gmd, GMDState
+from distillm.dla_metrics import DLAWindow, GMDWindow
 
 from rouge_metric import compute_metrics
 
@@ -259,18 +260,41 @@ def get_sparse_cost_kernel(args, model, teacher_model, device):
     return mat_K, mat_Kt
 
 
-def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None, loss_details=None):
+def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=None, mat_Kt=None, loss_details=None, gmd_state=None):
     if "dlakd" in args.type:
         if args.model_parallel:
             raise NotImplementedError
         labels = no_model_batch["label"]
         with torch.no_grad():
             teacher_model.eval()
-            if args.dla_geo_weight > 0:
+            if args.dla_objective == 'gmd' or args.dla_geo_weight > 0:
                 teacher_logits, features = teacher_forward_with_dla(teacher_model, model_batch, labels)
             else:
                 teacher_logits = teacher_model(**model_batch, use_cache=False).logits
                 features = None
+        if args.dla_objective == "gmd":
+            if gmd_state is None:
+                raise ValueError("GMD requires a run-local bandwidth/RNG state")
+            was_pending = gmd_state.sigma is None
+            sigma = gmd_state.resolve(teacher_logits, labels, features, args.dla_eps)
+            if was_pending and gmd_state.sigma is not None:
+                message = (f"GMD calibrated sigma={sigma:.8g} "
+                           f"(median DLA distance={gmd_state.median_distance:.8g}, "
+                           f"scale={args.gmd_sigma_scale})")
+                print_rank(message)
+                if args.save:
+                    save_rank(message, os.path.join(args.save, "log.txt"))
+            loss, stats = dla_gmd(
+                logits, teacher_logits, labels, features, sigma=sigma,
+                num_samples=args.gmd_num_samples,
+                context_chunk=args.gmd_context_chunk_size, vocab_chunk=args.gmd_vocab_chunk_size,
+                eps=args.dla_eps, student_temp=args.student_temp,
+                amid_alpha=args.amid_alpha, amid_lam=args.amid_lam if "amid" in args.type else 0.0,
+                estimator=args.gmd_estimator, generator=gmd_state.rng(logits.device), return_stats=True,
+            )
+            if loss_details is not None:
+                loss_details.update(gmd_stats=stats, gmd_sigma=sigma)
+            return loss
         result = dlakd(
             logits, teacher_logits, labels, features,
             beta=args.dla_geo_weight, eps=args.dla_eps,
@@ -356,6 +380,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     use_dlakd = "dlakd" in args.type
     if use_dlakd and teacher_model is None:
         raise ValueError("DLA-KD requires --teacher-model-path")
+    use_gmd = use_dlakd and args.dla_objective == "gmd"
     use_dla_amid = use_dlakd and "amid" in args.type
     if use_dla_amid and args.amid_div_order != "pr":
         raise ValueError("DLA-KD + AMiD supports only --amid-div-order pr")
@@ -363,7 +388,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                          or not 0.0 <= args.amid_lam <= 1.0):
         raise ValueError("DLA-KD + AMiD requires finite alpha and lambda in [0, 1]")
     if use_dlakd:
-        print_rank(f"DLA-KD target: {'AMiD assistant' if use_dla_amid else 'student'}; "
+        print_rank(f"DLA objective={args.dla_objective}; target: {'AMiD assistant' if use_dla_amid else 'student'}; "
                    f"alpha={args.amid_alpha if use_dla_amid else 'n/a'}, "
                    f"lambda={args.amid_lam if use_dla_amid else 0.0}")
 
@@ -388,7 +413,17 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     step, global_step = 1, 1
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
-    dla_window = DLAWindow(args.dla_geo_weight) if use_dlakd else None
+    gmd_state = None
+    if use_gmd:
+        gmd_state = GMDState(args.gmd_sigma, args.gmd_sigma_scale, seed=args.seed + dp_rank + 104729)
+        if args.gmd_num_samples <= 0 or args.gmd_context_chunk_size <= 0 or args.gmd_vocab_chunk_size < 0:
+            raise ValueError("Invalid GMD sampling/chunk configuration")
+        print_rank(f"GMD estimator={args.gmd_estimator}, samples={args.gmd_num_samples}, "
+                   f"sigma={args.gmd_sigma if args.gmd_sigma is not None else 'auto'}, "
+                   f"context_chunk={args.gmd_context_chunk_size}, vocab_chunk={args.gmd_vocab_chunk_size}")
+    def new_dla_window():
+        return GMDWindow(args.gmd_num_samples) if use_gmd else DLAWindow(args.dla_geo_weight)
+    dla_window = new_dla_window() if use_dlakd else None
     last_dla_info = None
 
     # Record only validations paired with a checkpoint saved in this run.
@@ -412,16 +447,33 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             student_temp=args.student_temp,
             kd_ratio=args.kd_ratio,
             dla_target="amid" if use_dla_amid else "student",
+            dla_objective=args.dla_objective,
             amid_alpha=args.amid_alpha if use_dla_amid else None,
             amid_lam=args.amid_lam if use_dla_amid else 0.0,
             train_loss=total_loss / dla_window.micro_batches,
             kd_loss=total_distil_loss / dla_window.micro_batches,
             partial_window=partial,
         )
+        if use_gmd:
+            metrics.update(
+                gmd_estimator=args.gmd_estimator,
+                gmd_num_samples=args.gmd_num_samples,
+                gmd_sigma=gmd_state.sigma if gmd_state.sigma is not None else metrics["gmd_sigma_max"],
+                gmd_sigma_source=gmd_state.source,
+                gmd_calibration_median=gmd_state.median_distance,
+                gmd_sigma_scale=args.gmd_sigma_scale,
+                gmd_context_chunk_size=args.gmd_context_chunk_size,
+                gmd_vocab_chunk_size=args.gmd_vocab_chunk_size,
+            )
         metrics = {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in metrics.items()}
         if args.save:
             save_rank(json.dumps(metrics, allow_nan=False), os.path.join(args.save, "dla_metrics.jsonl"))
-        dla_window = DLAWindow(args.dla_geo_weight)
+        dla_window = new_dla_window()
+        if use_gmd:
+            keys = ("gmd_loss", "gmd_direct_mc", "gmd_discrete_fkl", "gmd_posterior_kl",
+                    "gmd_sigma", "gmd_mc_variance", "gmd_direct_mc_variance", "gmd_grad_kd_rms",
+                    "gmd_negative_fraction")
+            return " | ".join(f"{key}: {metrics[key]:.6g}" if metrics[key] is not None else f"{key}: n/a" for key in keys)
         keys = ("dla_fkl", "dla_geo", "dla_weighted_geo", "dla_loss_ratio",
                 "dla_grad_fkl_rms", "dla_grad_geo_rms", "dla_grad_weighted_geo_rms",
                 "dla_grad_ratio", "dla_grad_cosine", "dla_grad_kd_rms")
@@ -512,7 +564,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
             loss_details = {} if use_dlakd else None
             if teacher_model is not None:
-                distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=mat_K, mat_Kt=mat_Kt, loss_details=loss_details)
+                distil_loss = get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model_batch, logits, epoch, mat_K=mat_K, mat_Kt=mat_Kt, loss_details=loss_details, gmd_state=gmd_state)
                 loss = (1 - args.kd_ratio) * lm_loss + args.kd_ratio * distil_loss
             else:
                 loss = lm_loss
@@ -534,11 +586,16 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 total_distil_loss += global_distil_loss
             if use_dlakd:
                 # One collective for losses and additive token-level gradient moments.
-                details = torch.cat([torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]]),
-                                     loss_details["grad_stats"]])
-                dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
-                dla_fkl, dla_geo, *grad_moments = details.tolist()
-                dla_window.add(dla_fkl / dp_world_size, dla_geo / dp_world_size, *grad_moments)
+                if use_gmd:
+                    details = loss_details["gmd_stats"]
+                    dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
+                    dla_window.add(details.tolist(), loss_details["gmd_sigma"])
+                else:
+                    details = torch.cat([torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]]),
+                                         loss_details["grad_stats"]])
+                    dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
+                    dla_fkl, dla_geo, *grad_moments = details.tolist()
+                    dla_window.add(dla_fkl / dp_world_size, dla_geo / dp_world_size, *grad_moments)
                 last_dla_info = dict(epoch=epoch, global_step=global_step, micro_step=step,
                                      lr=lr_scheduler.get_last_lr()[0])
 

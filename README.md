@@ -155,9 +155,142 @@ Extra arguments are appended as the last (quoted) argument of the script, e.g. t
 bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ./ 2012 1 -5 0.5 32 0.0001 abl_wass "--amid-div-name wass"
 ```
 
-## DLA-KD (experimental)
+## DLA-GMD (default DLA objective, experimental)
 
-The `dlakd` branch provides an independent distillation objective, usable
+Both DLA launchers now default to **DLA-induced Gaussian mixture divergence
+(GMD)**. The existing `--type dlakd` (standalone/no-LM) and
+`--type adaptive-amid-dlakd` (main/AMiD) continue to select the training
+framework, not the divergence. Pass `--dla-objective legacy` to recover the
+unchanged FKL + geometric MMD baseline described below. The positional
+`BETA_GEO` argument is still accepted for backwards compatibility, but is
+ignored by GMD, including when it is zero.
+
+At each supervised position, use the existing normalized, centered teacher
+DLA signatures `phi_v = (W B P)[v,:] / sqrt(S)`. In DLA space, each vocabulary
+token is represented by `K(z|v) = N(z; phi_v, sigma² I)`. The teacher and
+comparison distribution (student q or the AMiD assistant r) induce mixtures
+`P(z) = sum_v p_v K(z|v)` and `Q(z) = sum_v r_v K(z|v)`. GMD is
+`KL(P||Q)`, a single divergence, not a sum of additional KD terms.
+
+Samples are drawn by `v ~ Categorical(p), z = phi_v + sigma * noise`, with
+standard normal noise. The default estimator uses the KL chain rule:
+
+```
+rho_p(v|z) = p_v K(z|v)/P(z)
+rho_r(v|z) = r_v K(z|v)/Q(z)
+GMD_hat = KL(p||r) - mean_z KL(rho_p(.|z)||rho_r(.|z))
+gradient_wrt_comparison_logits = r - p + mean_z(rho_p - rho_r)
+```
+
+This is an unbiased estimator of the *same* mixture KL, not an additional
+FKL loss or a tunable regularizer. With small bandwidth it reduces sampling
+noise and at p=r its stochastic gradient vanishes. Variance reduction is
+not guaranteed for every bandwidth. `--gmd-estimator direct` selects the
+plain log-mixture-ratio estimator. If the discrete KL is infinite due to
+support mismatch, the chain estimator falls back to the direct estimator
+for those contexts. Finite-M estimates can be negative; they are not clamped.
+
+### Default bandwidth, memory and sampling
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--dla-objective` | `gmd` | `legacy` restores original FKL + MMD |
+| `--gmd-estimator` | `chain` | KL chain-rule or `direct` Monte Carlo |
+| `--gmd-sigma` | auto | Explicitly set a fixed positive bandwidth to skip calibration |
+| `--gmd-sigma-scale` | 0.25 | Multiplier of the median calibration distance |
+| `--gmd-num-samples` | 8 | Independent teacher mixture samples per supervised position |
+| `--gmd-context-chunk-size` | 8 | Contexts per FP32 computation chunk |
+| `--gmd-vocab-chunk-size` | 0 | Full vocabulary fast path; positive value streams vocabulary in two passes |
+
+Auto calibration projects only the teacher's top 8 tokens for up to 64
+evenly spaced supervised contexts per rank, pools positive finite pairwise
+DLA distances across ranks, and fixes sigma to 0.25 times their median on
+the first informative batch. If there are no positive distances, calibration
+remains pending (the temporary sigma 0.01 is logged until resolution; useful
+for empty/degenerate batches). This is an initial heuristic, not a tuned
+bandwidth. The realized bandwidth and median are logged in `dla_metrics.jsonl`.
+An independent rank-seeded generator does not perturb the rollout RNG.
+
+The implementation in `distillm/dla_gmd.py` computes Gaussian log kernels
+using matrix products, stable logsumexp, and a common sample-dependent
+shift that cancels in the density ratio. It never constructs a
+`[contexts, samples, vocabulary, components]` broadcast tensor.
+With context chunk C, vocabulary V, R components and M samples, the full
+path uses `[C,V,R]` and `[C,M,V]` temporaries; optional vocabulary
+chunking bounds those temporaries by the requested vocabulary chunk size,
+but requires a second projection pass for the posterior moments. Every
+token contributes to both mixture densities (no top-k truncation).
+The custom backward saves only the supervised-position gradient `[N,V]`
+and positions, with the appropriate AMiD and student-temperature chain rule.
+
+Unlike the legacy factorized first-moment loss, GMD still requires
+O(V d R) signature computation and O(M V R) kernel computation per
+supervised context; chunking limits memory, not total FLOPs. Benchmark
+runtime and peak GPU memory on the actual training GPU before committing
+to a long run. The default sigma, sample count and chunk sizes have not
+been tuned on the real model.
+
+### Running GMD or the preserved baseline
+
+```bash
+# Default GMD, main/AMiD setting (BETA_GEO positional slot is ignored)
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 0 8 0.0001 gmd_pilot
+
+# Default GMD, standalone/no-LM setting
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 0 8 0.0001 gmd_pilot
+
+# Fixed bandwidth (illustrative, not a recommended tuned value), direct estimator
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 0 8 0.0001 gmd_direct \
+  --gmd-sigma 0.03 --gmd-estimator direct --gmd-num-samples 16
+
+# Legacy FKL + geometric MMD (main/AMiD)
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 2000 16 0.0001 legacy \
+  --dla-objective legacy
+```
+
+The default `run_all.sh` training and evaluation wrappers use
+`gpt2-xl-to-base/v5_20epochs_gmd_amid` in the existing HF repo. To explicitly
+run the legacy pipeline, use `DLA_OBJECTIVE=legacy bash run_all.sh` (the
+legacy v4 HF destination is retained). Override both wrappers' shared HF
+subfolder with `DLA_HF_FOLDER` as needed. GMD local path names include
+estimator, sigma/auto scale and M; legacy paths keep their original beta tag.
+
+GMD uses the existing `dla_metrics.jsonl` and `log.txt` so checkpoint
+upload continues to include diagnostics. The JSONL records token-weighted
+GMD loss, direct MC estimate, discrete KL and posterior KL diagnostics,
+estimated per-context MC variance of the sample mean (both estimators),
+negative-estimate fraction, support mismatches, gradient norm RMS, and
+realized bandwidth/configuration. The discrete KL and posterior KL are
+diagnostics of the chain-rule estimator, not additional objectives. Undefined
+or nonfinite diagnostics are serialized as null. The ordinary training
+`kd_loss` retains the existing rank/microbatch averaging convention.
+
+CPU reference/gradient tests (including AMiD, fixed samples, streaming
+vocabulary, mask and limiting-behavior checks):
+
+```bash
+python tools/test_dla_gmd.py
+python tools/test_dlakd.py
+python tools/test_dla_metrics.py
+python tools/test_hf_upload.py
+```
+
+Optional loss-only synthetic benchmark on the target GPU (no downloads,
+training, model forward or actual student parameter updates):
+
+```bash
+python tools/benchmark_dla_gmd.py --device cuda --vocab 50257 --hidden 1600 \
+  --components 97 --contexts 32 --num-samples 8 --context-chunk 8
+```
+
+It reports median forward/backward times and incremental peak allocated
+CUDA memory for both objectives. Increase the context count to a realistic
+microbatch only after a successful smaller run. The numbers are not total
+model training runtime or total GPU memory.
+
+## DLA-KD legacy (experimental baseline)
+
+The original loss, selected with `--dla-objective legacy`, is an independent distillation objective, usable
 with or without AMiD and without Sinkhorn iterations or a static token-cost matrix. At each supervised
 next-token position, let `p` and `q` be the teacher and student softmax
 distributions. `B` contains the teacher's embedding/initial residual,
@@ -187,16 +320,16 @@ Use the same original student checkpoint and teacher checkpoint as the WASD
 
 ```bash
 # Standalone DLA-KD: beta_geo=1 (initial value, not tuned)
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 1 8 0.0001 pilot
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 1 8 0.0001 pilot --dla-objective legacy
 
 # Matched pure FKL baseline, with no DLA hooks
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2013 1 0 8 0.0001 fkl
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2013 1 0 8 0.0001 fkl --dla-objective legacy
 
 # Sweep geometric weight / reduce temporary geometry memory
-bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 100 8 0.0001 beta100 --dla-chunk-size 64
+bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2014 1 100 8 0.0001 beta100 --dla-objective legacy --dla-chunk-size 64
 ```
 
-`--type dlakd` selects the standalone objective. `--dla-geo-weight` defaults to
+`--type dlakd` selects the standalone training setting; `--dla-objective legacy` selects this loss. `--dla-geo-weight` defaults to
 1, `--dla-eps` to `1e-8`, and `--dla-chunk-size` to 128. Both GPT-2 DLA-KD
 launchers default to student temperature 2, matching the existing WASD script.
 Use `--student-temp 1` to reproduce the earlier temperature-1 setting. Geometry weight still
@@ -266,7 +399,7 @@ standalone `main_...` run paths. The `_nolm` launcher remains standalone.
 
 ```bash
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 2000 16 0.0001 amid_pilot \
-  --gradient-accumulation-steps 2 --amid-alpha -5 --amid-lam 0.5
+  --dla-objective legacy --gradient-accumulation-steps 2 --amid-alpha -5 --amid-lam 0.5
 ```
 
 Batch size 8 is deliberately
@@ -290,8 +423,8 @@ write-scoped `HF_TOKEN` environment variable (e.g. from Kaggle Secrets) or
 `hf auth login`.
 
 ```bash
-bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
-  --hf-repo-id username/dlakd-gpt2-pilot
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 0 8 0.0001 gmd_pilot \
+  --hf-repo-id username/dlakd-gmd-gpt2-pilot
 ```
 
 The selected model checkpoint folder (weights, config, tokenizer) is
@@ -322,7 +455,7 @@ to store a run in an existing public model repository:
 
 ```bash
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 2 2.0 8 0.0001 pilot \
-  --hf-repo-id username/dlakd-checkpoints --hf-folder gpt2-xl-to-base/beta2
+  --dla-objective legacy --hf-repo-id username/dlakd-checkpoints --hf-folder gpt2-xl-to-base/beta2
 ```
 
 Both evaluation and upload use `tools/find_best_ckpt.py`, which reads exact

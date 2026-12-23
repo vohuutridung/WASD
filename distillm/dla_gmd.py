@@ -1,0 +1,306 @@
+"""Gaussian-smoothed teacher DLA geometry, with exact full-vocabulary mixtures.
+
+The only approximation is Monte Carlo integration over teacher mixture samples.
+The chain-rule estimator is KL(p||r) - E_P KL(p(v|z)||r(v|z)); its first-order
+gradient is evaluated directly and saved, with no teacher or kernel graph.
+"""
+import math
+from contextlib import contextmanager
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from .dlakd import DLAFeatures, _assistant_log_probs, _assistant_pullback
+
+
+@contextmanager
+def _full_precision(device):
+    # Autocast/TF32 must not coarsen the distances, particularly for narrow
+    # kernels; restore the surrounding training policy afterwards.
+    previous = torch.get_float32_matmul_precision() if device.type == "cuda" else None
+    try:
+        if previous is not None:
+            torch.set_float32_matmul_precision("highest")
+        with torch.autocast(device_type=device.type, enabled=False):
+            yield
+    finally:
+        if previous is not None:
+            torch.set_float32_matmul_precision(previous)
+
+
+def _centered_projection(features, start, end, dtype, weight, mean_weight_sq, eps):
+    a = features.normalized_chunk(start, end, dtype).detach()
+    a = a - a.mean(dim=1, keepdim=True)
+    scale = ((a.square().sum((1, 2)) + eps) * mean_weight_sq).clamp_min(torch.finfo(dtype).tiny)
+    return a / scale.sqrt()[:, None, None]  # [C,R,d]
+
+
+def _project(a, weight):
+    return (a @ weight.T).transpose(1, 2)  # [C,V,R]
+
+
+def _selected_projection(a, weight, indices):
+    # Avoid expanding the entire vocabulary for calibration or sampled centers.
+    return torch.bmm(weight[indices], a.transpose(1, 2))
+
+
+@torch.no_grad()
+def calibration_distances(teacher_logits, labels, features, *, eps=1e-8, max_contexts=64, top_tokens=8):
+    """Fixed-size, zero-padded positive pair distances among teacher top tokens.
+
+    This inexpensive calibration projects only selected tokens, not V tokens.
+    The contexts are evenly spaced among the supervised positions.
+    """
+    vocab = teacher_logits.shape[-1]
+    k = min(vocab, top_tokens)
+    pairs = torch.triu_indices(k, k, offset=1, device=teacher_logits.device)
+    out = torch.zeros(max_contexts * pairs.shape[1], device=teacher_logits.device, dtype=torch.float32)
+    positions = labels.reshape(-1).ne(-100).nonzero(as_tuple=True)[0]
+    n = positions.numel()
+    if not n or k < 2:
+        return out
+    # Use at most max_contexts, including both endpoints when possible.
+    chosen = torch.linspace(0, n - 1, min(n, max_contexts), device=positions.device).long()
+    with _full_precision(teacher_logits.device):
+        weight = features.unembedding.detach().float()
+        mean_weight_sq = weight.norm().square() / vocab
+        # Only collect the selected residual positions.
+        selected = DLAFeatures(
+            tuple(x.index_select(0, chosen) for x in features.components),
+            features.final_residual.index_select(0, chosen), features.norm_weight,
+            features.norm_eps, features.layer_norm, features.unembedding,
+        )
+        a = _centered_projection(selected, 0, len(chosen), torch.float32, weight, mean_weight_sq, eps)
+        indices = teacher_logits.detach().reshape(-1, vocab).index_select(0, positions[chosen]).topk(k, dim=-1).indices
+        phi = _selected_projection(a, weight, indices)
+        distances = (phi[:, pairs[0]] - phi[:, pairs[1]]).norm(dim=-1).flatten()
+        out[:distances.numel()] = distances
+    return out
+
+
+class GMDState:
+    """Run-local fixed bandwidth and dedicated Monte Carlo RNG (not rollout RNG)."""
+    def __init__(self, sigma=None, sigma_scale=0.25, seed=0):
+        if sigma is not None and (not math.isfinite(sigma) or sigma <= 0):
+            raise ValueError("gmd_sigma must be finite and positive")
+        if not math.isfinite(sigma_scale) or sigma_scale <= 0:
+            raise ValueError("gmd_sigma_scale must be finite and positive")
+        self.sigma = sigma
+        self.sigma_scale = sigma_scale
+        self.median_distance = None
+        self.source = "fixed" if sigma is not None else "pending"
+        self.seed = seed
+        self.generator = None
+
+    def rng(self, device):
+        if self.generator is None:
+            self.generator = torch.Generator(device=device)
+            self.generator.manual_seed(self.seed)
+        return self.generator
+
+    def resolve(self, teacher_logits, labels, features, eps):
+        """Calibrate once across ranks, including ranks with no valid labels."""
+        if self.sigma is not None:
+            return self.sigma
+        distances = calibration_distances(teacher_logits, labels, features, eps=eps)
+        if dist.is_available() and dist.is_initialized():
+            gathered = [torch.empty_like(distances) for _ in range(dist.get_world_size())]
+            dist.all_gather(gathered, distances)
+            distances = torch.cat(gathered)
+        positive = distances[torch.isfinite(distances) & (distances > 0)]
+        if positive.numel():
+            self.median_distance = positive.median().item()
+            self.sigma = self.sigma_scale * self.median_distance
+            self.source = "calibrated"
+            return self.sigma
+        # All-ignored or degenerate top-token geometry: keep calibration pending.
+        # This temporary value is explicitly logged and never becomes the fixed bandwidth.
+        return 0.01
+
+
+def _log_kernel(phi, anchors, noise, indices, start, sigma):
+    """Relative log Gaussian [C,M,K], omitting the common -||noise||²/2.
+
+    z = anchor + sigma * noise. Using the anchor displacement instead of z
+    avoids cancellation of the sampled Gaussian's own squared distance for
+    small sigma. All similarities are still computed by matrix multiplication.
+    """
+    phi_t = phi.transpose(1, 2)
+    distance_sq = (anchors.square().sum(-1, keepdim=True) + torch.linalg.vector_norm(phi, dim=-1).square()[:, None, :]
+                   - 2 * torch.bmm(anchors, phi_t)).clamp_min_(0)
+    cross = torch.bmm(noise, phi_t) - (noise * anchors).sum(-1, keepdim=True)
+    kernel = -0.5 * (distance_sq / sigma) / sigma + cross / sigma
+    # The selected component has exactly zero displacement, even in FP32.
+    local = indices - start
+    inside = (local >= 0) & (local < phi.shape[1])
+    safe = local.clamp(0, phi.shape[1] - 1).unsqueeze(-1)
+    old = kernel.gather(-1, safe)
+    kernel.scatter_(-1, safe, torch.where(inside.unsqueeze(-1), torch.zeros_like(old), old))
+    return kernel
+
+
+def _estimate(log_p, log_r, kernel_blocks, estimator):
+    """Compute per-context estimates and exact per-sample logit derivatives.
+
+    kernel_blocks is a callable yielding (start, kernel); it is replayed for
+    posterior moments after the global mixture log normalizers are known.
+    """
+    p, r = log_p.exp(), log_r.exp()
+    fkl = torch.where(p > 0, p * (log_p - log_r), 0.0).sum(-1)
+    log_P = log_Q = None
+    for start, kernel in kernel_blocks():
+        end = start + kernel.shape[-1]
+        lp = torch.logsumexp(log_p[:, None, start:end] + kernel, -1)
+        lr = torch.logsumexp(log_r[:, None, start:end] + kernel, -1)
+        log_P = lp if log_P is None else torch.logaddexp(log_P, lp)
+        log_Q = lr if log_Q is None else torch.logaddexp(log_Q, lr)
+    direct = log_P - log_Q
+    correction = torch.zeros_like(direct)
+    # With disjoint discrete support the chain-rule subtraction is inf-inf.
+    # The continuous mixture KL remains finite; use its direct estimator.
+    chain_valid = torch.isfinite(fkl) & ~(torch.isfinite(log_p) & torch.isneginf(log_r)).any(-1)
+    use_chain = chain_valid if estimator == "chain" else torch.zeros_like(chain_valid)
+    grad = torch.empty_like(r)
+    for start, kernel in kernel_blocks():
+        end = start + kernel.shape[-1]
+        log_post_p = log_p[:, None, start:end] + kernel - log_P.unsqueeze(-1)
+        log_post_r = log_r[:, None, start:end] + kernel - log_Q.unsqueeze(-1)
+        post_p, post_r = log_post_p.exp(), log_post_r.exp()
+        # If a token has zero teacher mass it contributes zero posterior KL.
+        correction += torch.where(post_p > 0, post_p * (log_post_p - log_post_r), 0.0).sum(-1)
+        chain_grad = (r[:, start:end] - p[:, start:end]) + (post_p - post_r).mean(1)
+        direct_grad = r[:, start:end] - post_r.mean(1)
+        grad[:, start:end] = torch.where(use_chain[:, None], chain_grad, direct_grad)
+    chain = fkl[:, None] - correction
+    samples = torch.where(use_chain[:, None], chain, direct)
+    loss = samples.mean(-1)
+    m = samples.shape[-1]
+    var = samples.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
+    direct_var = direct.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
+    # [sum GMD, sum direct MC, sum discrete FKL, sum posterior KL, sum variance
+    #  of selected estimator mean, direct variance, negative estimates, fallbacks]
+    stats = torch.stack((loss.sum(), direct.mean(-1).sum(), fkl.sum(),
+                         correction.mean(-1).sum(), var.sum(), direct_var.sum(),
+                         (loss < 0).sum().to(loss.dtype), (~chain_valid).sum().to(loss.dtype)))
+    return loss, grad, stats
+
+
+class _GMDLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, teacher_logits, mask, features, sigma, num_samples,
+                context_chunk, vocab_chunk, eps, temperature, alpha, lam, estimator,
+                generator, fixed_samples):
+        dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+        positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
+        n, vocab = positions.numel(), logits.shape[-1]
+        ctx.shape, ctx.logit_dtype, ctx.chunk_size = logits.shape, logits.dtype, context_chunk
+        flat_logits, flat_teacher = logits.reshape(-1, vocab), teacher_logits.detach().reshape(-1, vocab)
+        gradient = torch.empty((n, vocab), device=logits.device, dtype=dtype)
+        # [token count, eight estimator statistics, grad squared sum]
+        stats = torch.zeros(10, device=logits.device, dtype=dtype)
+        stats[0] = n
+        with _full_precision(logits.device):
+            if n:
+                weight = features.unembedding.detach().to(dtype)
+                mean_weight_sq = weight.norm().square() / vocab
+            for start in range(0, n, context_chunk):
+                end = min(n, start + context_chunk)
+                idx = positions[start:end]
+                log_q = F.log_softmax(flat_logits.index_select(0, idx).to(dtype) / temperature, -1)
+                log_p = F.log_softmax(flat_teacher.index_select(0, idx).to(dtype), -1)
+                if lam:
+                    log_r, q_share = _assistant_log_probs(log_p, log_q, alpha, lam)
+                else:
+                    log_r, q_share = log_q, None
+                a = _centered_projection(features, start, end, dtype, weight, mean_weight_sq, eps)
+                if fixed_samples is None:
+                    indices = torch.multinomial(log_p.exp(), num_samples, replacement=True, generator=generator)
+                    noise = torch.randn(end - start, num_samples, a.shape[1], device=logits.device,
+                                        dtype=dtype, generator=generator)
+                else:
+                    indices = fixed_samples[0][start:end]
+                    noise = fixed_samples[1][start:end].to(dtype)
+                if vocab_chunk >= vocab:
+                    # Fast full vocabulary path: project once and retain only [C,M,V].
+                    phi = _project(a, weight)
+                    anchors = phi.gather(1, indices.unsqueeze(-1).expand(-1, -1, phi.shape[-1]))
+                    kernel = _log_kernel(phi, anchors, noise, indices, 0, sigma)
+                    del phi, anchors
+                    def blocks():
+                        yield 0, kernel
+                else:
+                    # Two passes, without retaining [C,V,R] or [C,M,V].
+                    anchors = _selected_projection(a, weight, indices)
+                    def blocks():
+                        for vstart in range(0, vocab, vocab_chunk):
+                            phi = _project(a, weight[vstart:vstart + vocab_chunk])
+                            yield vstart, _log_kernel(phi, anchors, noise, indices, vstart, sigma)
+                _, grad, moments = _estimate(log_p, log_r, blocks, estimator)
+                if lam:
+                    grad = _assistant_pullback(grad, log_q.exp(), q_share)
+                grad = grad / temperature
+                stats[1:9] += moments
+                stats[9] += grad.square().sum()
+                gradient[start:end] = grad / max(n, 1)
+                del blocks
+                if vocab_chunk >= vocab:
+                    del kernel
+                else:
+                    del anchors
+                del a, log_p, log_q, log_r, grad, moments, indices, noise, q_share
+        loss = stats[1] / max(n, 1)
+        ctx.save_for_backward(positions, gradient)
+        ctx.mark_non_differentiable(stats)
+        return loss, stats
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output, grad_stats):
+        positions, gradient = ctx.saved_tensors
+        result = torch.zeros(ctx.shape, dtype=ctx.logit_dtype, device=gradient.device)
+        flat = result.view(-1, ctx.shape[-1])
+        for start in range(0, positions.numel(), ctx.chunk_size):
+            end = min(positions.numel(), start + ctx.chunk_size)
+            flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
+        return (result,) + (None,) * 14
+
+
+def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
+            context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
+            amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
+            return_stats=False, fixed_samples=None):
+    """Mean GMD with full vocabulary and teacher-only Monte Carlo samples.
+
+    fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons.
+    The custom backward supports the exact first-order gradient, not higher orders.
+    """
+    if logits.shape != teacher_logits.shape or logits.shape[:-1] != labels.shape:
+        raise ValueError("GMD requires aligned logits, labels and shared vocabulary")
+    if not math.isfinite(sigma) or sigma <= 0 or not math.isfinite(eps) or eps <= 0:
+        raise ValueError("GMD requires finite sigma and eps > 0")
+    if num_samples <= 0 or context_chunk <= 0 or vocab_chunk < 0:
+        raise ValueError("GMD needs positive sample/context counts and nonnegative vocabulary chunk size")
+    if not math.isfinite(student_temp) or student_temp <= 0:
+        raise ValueError("student_temp must be finite and positive")
+    if not math.isfinite(amid_alpha) or not math.isfinite(amid_lam) or not 0 <= amid_lam <= 1:
+        raise ValueError("GMD requires finite AMiD alpha and lambda in [0, 1]")
+    if estimator not in {"chain", "direct"}:
+        raise ValueError("GMD estimator must be chain or direct")
+    n = int(labels.ne(-100).sum())
+    if features is None or features.final_residual.shape[0] != n or any(
+        component.shape != features.final_residual.shape for component in features.components
+    ):
+        raise ValueError("GMD requires DLA features aligned with the supervised positions")
+    if features.unembedding.shape != (logits.shape[-1], features.final_residual.shape[-1]):
+        raise ValueError("GMD requires aligned teacher LM head")
+    if fixed_samples is not None:
+        if (fixed_samples[0].shape != (n, num_samples) or
+                fixed_samples[1].shape != (n, num_samples, len(features.components))):
+            raise ValueError("GMD fixed samples have incorrect shapes")
+    loss, stats = _GMDLoss.apply(
+        logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
+        context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
+        amid_alpha, amid_lam, estimator, generator, fixed_samples,
+    )
+    return (loss, stats) if return_stats else loss

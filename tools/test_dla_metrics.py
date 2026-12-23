@@ -64,5 +64,33 @@ class DLAWindowTests(unittest.TestCase):
         json.dumps(log, allow_nan=False)
 
 
+class GMDWindowTests(unittest.TestCase):
+    def test_token_weighted_diagnostics_and_sigma_range(self):
+        window = metrics.GMDWindow(8)
+        window.add([2, 1., 2., 3., 2., .4, .8, 0, 0, 8.], .01)
+        window.add([6, 7., 6., 9., 2., 1.2, 1.6, 1, 0, 24.], .02)
+        log = window.summary()
+        self.assertEqual(log["supervised_tokens"], 8)
+        self.assertEqual(log["gmd_loss"], 1.)
+        self.assertEqual(log["gmd_discrete_fkl"], 1.5)
+        self.assertAlmostEqual(log["gmd_mc_variance"], .2)
+        self.assertEqual(log["gmd_negative_fraction"], .125)
+        self.assertEqual(log["gmd_grad_kd_rms"], 2.)
+        self.assertEqual(log["gmd_sigma_min"], .01)
+        self.assertEqual(log["gmd_sigma_max"], .02)
+        json.dumps(log, allow_nan=False)
+
+    def test_empty_and_support_mismatch_are_json_safe(self):
+        window = metrics.GMDWindow(1)
+        window.add([0.] * 10, .01)
+        self.assertIsNone(window.summary()["gmd_loss"])
+        window.add([1, .2, .2, float("inf"), float("inf"), 0, 0, 0, 1, .1], .01)
+        log = window.summary()
+        self.assertEqual(log["gmd_support_mismatch_contexts"], 1)
+        self.assertIsNone(log["gmd_discrete_fkl"])
+        self.assertIsNone(log["gmd_mc_variance"])
+        json.dumps(log, allow_nan=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
