@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--components", type=int, default=25)
     parser.add_argument("--sigma", type=float)
+    parser.add_argument("--bandwidth", choices=("fixed", "adaptive"), default="fixed")
+    parser.add_argument("--sigma-scale", type=float, default=.25)
     parser.add_argument("--num-samples", type=int, default=8)
     parser.add_argument("--context-chunk", type=int, default=8)
     parser.add_argument("--vocab-chunk", type=int, default=0)
@@ -59,7 +61,7 @@ def main():
         if device.type == "cuda":
             torch.cuda.synchronize(device)
 
-    state = gmd.GMDState(args.sigma, seed=19)
+    state = gmd.GMDState(args.sigma, args.sigma_scale, seed=19, bandwidth=args.bandwidth)
     sync()
     start = time.perf_counter()
     sigma = state.resolve(teacher, labels, features, 1e-8)
@@ -102,6 +104,7 @@ def main():
     new = measure(lambda: gmd.dla_gmd(student, teacher, labels, features, sigma=sigma,
                                      num_samples=args.num_samples, context_chunk=args.context_chunk,
                                      vocab_chunk=args.vocab_chunk, estimator=args.estimator,
+                                     adaptive_scale=args.sigma_scale if args.bandwidth == "adaptive" else None,
                                      generator=state.rng(device), return_stats=True, **common)[0])
     print(json.dumps({
         "note": "Synthetic loss-only benchmark; excludes model forward, network backward, optimizer and rollout.",

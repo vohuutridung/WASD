@@ -80,14 +80,19 @@ def calibration_distances(teacher_logits, labels, features, *, eps=1e-8, max_con
 
 
 class GMDState:
-    """Run-local fixed bandwidth and dedicated Monte Carlo RNG (not rollout RNG)."""
-    def __init__(self, sigma=None, sigma_scale=0.25, seed=0):
+    """Run-local fixed/fallback bandwidth and dedicated Monte Carlo RNG."""
+    def __init__(self, sigma=None, sigma_scale=0.25, seed=0, bandwidth="fixed"):
+        if bandwidth not in {"fixed", "adaptive"}:
+            raise ValueError("GMD bandwidth must be fixed or adaptive")
+        if bandwidth == "adaptive" and sigma is not None:
+            raise ValueError("--gmd-sigma is only valid with --gmd-bandwidth fixed; adaptive uses --gmd-sigma-scale")
         if sigma is not None and (not math.isfinite(sigma) or sigma <= 0):
             raise ValueError("gmd_sigma must be finite and positive")
         if not math.isfinite(sigma_scale) or sigma_scale <= 0:
             raise ValueError("gmd_sigma_scale must be finite and positive")
         self.sigma = sigma
         self.sigma_scale = sigma_scale
+        self.bandwidth = bandwidth
         self.median_distance = None
         self.source = "fixed" if sigma is not None else "pending"
         self.seed = seed
@@ -100,7 +105,7 @@ class GMDState:
         return self.generator
 
     def resolve(self, teacher_logits, labels, features, eps):
-        """Calibrate once across ranks, including ranks with no valid labels."""
+        """Calibrate global fixed/fallback sigma once across all ranks."""
         if self.sigma is not None:
             return self.sigma
         distances = calibration_distances(teacher_logits, labels, features, eps=eps)
@@ -119,6 +124,29 @@ class GMDState:
         return 0.01
 
 
+def _adaptive_sigma(a, weight, log_p, scale, fallback, top_tokens=8):
+    """One teacher-only bandwidth per context, using positive finite distances.
+
+    The lower median matches Tensor.median() used in global calibration.
+    Project only top-k tokens; full-vocabulary density evaluation is unchanged.
+    A context without any valid positive distance uses the global fallback.
+    """
+    k = min(weight.shape[0], top_tokens)
+    if k < 2:
+        return a.new_full((a.shape[0],), fallback), a.new_ones((a.shape[0],), dtype=torch.bool)
+    indices = log_p.topk(k, dim=-1).indices
+    phi = _selected_projection(a, weight, indices)
+    pairs = torch.triu_indices(k, k, offset=1, device=a.device)
+    distances = (phi[:, pairs[0]] - phi[:, pairs[1]]).norm(dim=-1)
+    valid = torch.isfinite(distances) & (distances > 0)
+    counts = valid.sum(dim=-1)
+    ordered = distances.masked_fill(~valid, float("inf")).sort(dim=-1).values
+    median = ordered.gather(1, ((counts - 1).clamp_min(0) // 2).unsqueeze(1)).squeeze(1)
+    sigma = median * scale
+    use_fallback = (counts == 0) | ~torch.isfinite(sigma) | (sigma <= 0)
+    return torch.where(use_fallback, fallback, sigma), use_fallback
+
+
 def _log_kernel(phi, anchors, noise, indices, start, sigma):
     """Relative log Gaussian [C,M,K], omitting the common -||noise||²/2.
 
@@ -130,6 +158,8 @@ def _log_kernel(phi, anchors, noise, indices, start, sigma):
     distance_sq = (anchors.square().sum(-1, keepdim=True) + torch.linalg.vector_norm(phi, dim=-1).square()[:, None, :]
                    - 2 * torch.bmm(anchors, phi_t)).clamp_min_(0)
     cross = torch.bmm(noise, phi_t) - (noise * anchors).sum(-1, keepdim=True)
+    if torch.is_tensor(sigma):
+        sigma = sigma[:, None, None]
     kernel = -0.5 * (distance_sq / sigma) / sigma + cross / sigma
     # The selected component has exactly zero displacement, even in FP32.
     local = indices - start
@@ -190,7 +220,7 @@ class _GMDLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, teacher_logits, mask, features, sigma, num_samples,
                 context_chunk, vocab_chunk, eps, temperature, alpha, lam, estimator,
-                generator, fixed_samples):
+                generator, fixed_samples, adaptive_scale):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n, vocab = positions.numel(), logits.shape[-1]
@@ -200,6 +230,8 @@ class _GMDLoss(torch.autograd.Function):
         # [token count, eight estimator statistics, grad squared sum]
         stats = torch.zeros(10, device=logits.device, dtype=dtype)
         stats[0] = n
+        bandwidths = torch.empty(n, device=logits.device, dtype=dtype)
+        bandwidth_fallbacks = torch.zeros((), device=logits.device, dtype=dtype)
         with _full_precision(logits.device):
             if n:
                 weight = features.unembedding.detach().to(dtype)
@@ -214,6 +246,12 @@ class _GMDLoss(torch.autograd.Function):
                 else:
                     log_r, q_share = log_q, None
                 a = _centered_projection(features, start, end, dtype, weight, mean_weight_sq, eps)
+                if adaptive_scale is not None:
+                    chunk_sigma, used_fallback = _adaptive_sigma(a, weight, log_p, adaptive_scale, sigma)
+                    bandwidth_fallbacks += used_fallback.sum()
+                else:
+                    chunk_sigma = sigma
+                bandwidths[start:end] = chunk_sigma
                 if fixed_samples is None:
                     indices = torch.multinomial(log_p.exp(), num_samples, replacement=True, generator=generator)
                     noise = torch.randn(end - start, num_samples, a.shape[1], device=logits.device,
@@ -225,7 +263,7 @@ class _GMDLoss(torch.autograd.Function):
                     # Fast full vocabulary path: project once and retain only [C,M,V].
                     phi = _project(a, weight)
                     anchors = phi.gather(1, indices.unsqueeze(-1).expand(-1, -1, phi.shape[-1]))
-                    kernel = _log_kernel(phi, anchors, noise, indices, 0, sigma)
+                    kernel = _log_kernel(phi, anchors, noise, indices, 0, chunk_sigma)
                     del phi, anchors
                     def blocks():
                         yield 0, kernel
@@ -235,7 +273,7 @@ class _GMDLoss(torch.autograd.Function):
                     def blocks():
                         for vstart in range(0, vocab, vocab_chunk):
                             phi = _project(a, weight[vstart:vstart + vocab_chunk])
-                            yield vstart, _log_kernel(phi, anchors, noise, indices, vstart, sigma)
+                            yield vstart, _log_kernel(phi, anchors, noise, indices, vstart, chunk_sigma)
                 _, grad, moments = _estimate(log_p, log_r, blocks, estimator)
                 if lam:
                     grad = _assistant_pullback(grad, log_q.exp(), q_share)
@@ -251,34 +289,39 @@ class _GMDLoss(torch.autograd.Function):
                 del a, log_p, log_q, log_r, grad, moments, indices, noise, q_share
         loss = stats[1] / max(n, 1)
         ctx.save_for_backward(positions, gradient)
-        ctx.mark_non_differentiable(stats)
-        return loss, stats
+        ctx.mark_non_differentiable(stats, bandwidths, bandwidth_fallbacks)
+        return loss, stats, bandwidths, bandwidth_fallbacks
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output, grad_stats):
+    def backward(ctx, grad_output, grad_stats, grad_bandwidths, grad_bandwidth_fallbacks):
         positions, gradient = ctx.saved_tensors
         result = torch.zeros(ctx.shape, dtype=ctx.logit_dtype, device=gradient.device)
         flat = result.view(-1, ctx.shape[-1])
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(positions.numel(), start + ctx.chunk_size)
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return (result,) + (None,) * 14
+        return (result,) + (None,) * 15
 
 
 def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
             context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
             amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
-            return_stats=False, fixed_samples=None):
+            return_stats=False, fixed_samples=None, adaptive_scale=None,
+            return_bandwidth_stats=False):
     """Mean GMD with full vocabulary and teacher-only Monte Carlo samples.
 
     fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons.
+    adaptive_scale enables per-context bandwidth; sigma is then the fallback.
+    return_bandwidth_stats returns (loss, stats, per-context sigmas, fallback count).
     The custom backward supports the exact first-order gradient, not higher orders.
     """
     if logits.shape != teacher_logits.shape or logits.shape[:-1] != labels.shape:
         raise ValueError("GMD requires aligned logits, labels and shared vocabulary")
     if not math.isfinite(sigma) or sigma <= 0 or not math.isfinite(eps) or eps <= 0:
         raise ValueError("GMD requires finite sigma and eps > 0")
+    if adaptive_scale is not None and (not math.isfinite(adaptive_scale) or adaptive_scale <= 0):
+        raise ValueError("GMD adaptive bandwidth scale must be finite and positive")
     if num_samples <= 0 or context_chunk <= 0 or vocab_chunk < 0:
         raise ValueError("GMD needs positive sample/context counts and nonnegative vocabulary chunk size")
     if not math.isfinite(student_temp) or student_temp <= 0:
@@ -298,9 +341,11 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         if (fixed_samples[0].shape != (n, num_samples) or
                 fixed_samples[1].shape != (n, num_samples, len(features.components))):
             raise ValueError("GMD fixed samples have incorrect shapes")
-    loss, stats = _GMDLoss.apply(
+    loss, stats, bandwidths, bandwidth_fallbacks = _GMDLoss.apply(
         logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
         context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
-        amid_alpha, amid_lam, estimator, generator, fixed_samples,
+        amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale,
     )
+    if return_bandwidth_stats:
+        return loss, stats, bandwidths, bandwidth_fallbacks
     return (loss, stats) if return_stats else loss

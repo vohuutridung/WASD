@@ -53,6 +53,8 @@ class GMDTests(unittest.TestCase):
         w = self.features.unembedding.detach()
         scale = (centered.square().sum((1, 2)) + 1e-8) * w.square().sum() / w.shape[0]
         phi = (w @ centered.transpose(1, 2)) / scale.sqrt()[:, None, None]
+        if torch.is_tensor(sigma):
+            sigma = sigma[:, None, None]
         indices, noise = self.samples if samples is None else samples
         z = phi.gather(1, indices[..., None].expand(-1, -1, phi.shape[-1])) + sigma*noise
         k = -(z[:, :, None, :] - phi[:, None, :, :]).square().sum(-1)/(2*sigma**2)
@@ -99,6 +101,71 @@ class GMDTests(unittest.TestCase):
             amid_lam=.5, vocab_chunk=3,
         )
         self.assertTrue(torch.autograd.gradcheck(fn, (self.logits,), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_adaptive_bandwidth_dense_value_gradient_and_chunks(self):
+        # Independent dense geometry and per-context pairwise medians.
+        b = self.features.normalized_chunk(0, 4, torch.double).detach()
+        centered = b - b.mean(1, keepdim=True)
+        w = self.features.unembedding.detach()
+        scale = (centered.square().sum((1, 2)) + 1e-8) * w.square().sum() / w.shape[0]
+        phi = (w @ centered.transpose(1, 2)) / scale.sqrt()[:, None, None]
+        expected_sigma = torch.stack([torch.pdist(row).median() * .5 for row in phi])
+        self.assertGreater(expected_sigma.std().item(), 0.)
+        for estimator in ("chain", "direct"):
+            expected = self.reference(self.logits, expected_sigma, estimator, 2., -5., .5)
+            expected_grad = torch.autograd.grad(expected, self.logits)[0]
+            for c, v in ((1, 0), (3, 2), (20, 20)):
+                with self.subTest(estimator=estimator, c=c, v=v):
+                    actual, stats, sigmas, fallbacks = self.loss(
+                        adaptive_scale=.5, estimator=estimator, student_temp=2., amid_lam=.5,
+                        context_chunk=c, vocab_chunk=v, return_bandwidth_stats=True)
+                    torch.testing.assert_close(sigmas, expected_sigma)
+                    self.assertEqual(fallbacks.item(), 0)
+                    torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                    torch.testing.assert_close(torch.autograd.grad(actual, self.logits)[0], expected_grad,
+                                               atol=2e-9, rtol=2e-8)
+                    self.assertEqual(stats[0].item(), 4)
+                    self.assertFalse(sigmas.requires_grad)
+        self.assertIsNone(self.teacher.grad)
+        self.assertIsNone(self.features.unembedding.grad)
+
+    def test_adaptive_sigma_teacher_top_eight_positive_pairs_and_fallback(self):
+        a = torch.tensor([[[1.]], [[0.]]], dtype=torch.double)
+        # Last two entries are far away but not in the teacher top-8.
+        w = torch.tensor([[0.], [0.], [1.], [2.], [3.], [4.], [5.], [6.], [100.], [200.]],
+                         dtype=torch.double)
+        p = torch.arange(10., 0., -1., dtype=torch.double).expand(2, -1)
+        sigmas, fallback = gmd._adaptive_sigma(a, w, p, .5, .123)
+        distances = torch.pdist(w[:8])
+        expected = distances[distances > 0].median() * .5
+        torch.testing.assert_close(sigmas, torch.tensor([expected.item(), .123], dtype=torch.double))
+        self.assertEqual(fallback.tolist(), [False, True])
+
+    def test_adaptive_degenerate_empty_and_invalid_mode(self):
+        f = self.features
+        degenerate = dla.DLAFeatures(tuple(torch.zeros_like(x) for x in f.components),
+                                     f.final_residual, f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        loss, _, sigmas, fallbacks = gmd.dla_gmd(
+            self.logits, self.teacher, self.labels, degenerate, sigma=.123, adaptive_scale=.5,
+            num_samples=self.m, fixed_samples=self.samples, return_bandwidth_stats=True)
+        torch.testing.assert_close(sigmas, torch.full_like(sigmas, .123))
+        self.assertEqual(fallbacks.item(), 4)
+        torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-13, rtol=0)
+        empty = torch.full_like(self.labels, -100)
+        features = dla.DLAFeatures(tuple(x[:0] for x in f.components), f.final_residual[:0],
+                                   f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        loss, stats, sigmas, fallbacks = gmd.dla_gmd(
+            self.logits, self.teacher, empty, features, sigma=.1, adaptive_scale=.5,
+            return_bandwidth_stats=True)
+        self.assertEqual(sigmas.numel(), 0)
+        self.assertEqual(fallbacks.item(), 0)
+        self.assertEqual(stats[0].item(), 0)
+        self.assertEqual(loss.item(), 0)
+        torch.testing.assert_close(torch.autograd.grad(loss, self.logits)[0], torch.zeros_like(self.logits))
+        with self.assertRaises(ValueError):
+            gmd.GMDState(.1, bandwidth="adaptive")
+        with self.assertRaises(ValueError):
+            self.loss(adaptive_scale=0.)
 
     def test_chain_zero_at_equal_distributions(self):
         self.logits = (self.teacher.detach()*2).requires_grad_()

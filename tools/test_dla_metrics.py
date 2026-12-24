@@ -78,7 +78,27 @@ class GMDWindowTests(unittest.TestCase):
         self.assertEqual(log["gmd_grad_kd_rms"], 2.)
         self.assertEqual(log["gmd_sigma_min"], .01)
         self.assertEqual(log["gmd_sigma_max"], .02)
+        self.assertAlmostEqual(log["gmd_sigma_mean"], .0175)
+        self.assertAlmostEqual(log["gmd_geometry_ratio"], 4/12)
+        self.assertAlmostEqual(log["gmd_sigma_p50"], .02)
         json.dumps(log, allow_nan=False)
+
+    def test_adaptive_pooled_bandwidths_with_uneven_rank_counts(self):
+        window = metrics.GMDWindow(16)
+        # Rank-local sigmas only, while stats + fallback count are global.
+        window.add([4, 1, 1, 2, 1, .4, .8, 0, 0, 4], [.01], 1)
+        window.add([2, 1, 1, 2, 1, .4, .8, 0, 0, 2], [.03], 0)
+        log = window.summary([.01, .03, .02, .04, .05, .06])
+        self.assertAlmostEqual(log["gmd_sigma_mean"], .035)
+        self.assertAlmostEqual(log["gmd_sigma_p10"], .015)
+        self.assertAlmostEqual(log["gmd_sigma_p50"], .035)
+        self.assertAlmostEqual(log["gmd_sigma_p90"], .055)
+        self.assertAlmostEqual(log["gmd_sigma_std"], math.sqrt(35/12)*.01)
+        self.assertAlmostEqual(log["gmd_sigma_fallback_fraction"], 1/6)
+        self.assertEqual(log["gmd_sigma_fallback_count"], 1)
+        self.assertAlmostEqual(log["gmd_geometry_ratio"], .5)
+        with self.assertRaises(ValueError):
+            window.summary()
 
     def test_empty_and_support_mismatch_are_json_safe(self):
         window = metrics.GMDWindow(1)

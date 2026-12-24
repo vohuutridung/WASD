@@ -196,20 +196,32 @@ for those contexts. Finite-M estimates can be negative; they are not clamped.
 | --- | --- | --- |
 | `--dla-objective` | `gmd` | `legacy` restores original FKL + MMD |
 | `--gmd-estimator` | `chain` | KL chain-rule or `direct` Monte Carlo |
-| `--gmd-sigma` | auto | Explicitly set a fixed positive bandwidth to skip calibration |
-| `--gmd-sigma-scale` | 0.25 | Multiplier of the median calibration distance |
+| `--gmd-bandwidth` | `fixed` | `adaptive` selects a separate teacher-only bandwidth per supervised context |
+| `--gmd-sigma` | auto | Explicit fixed positive bandwidth (fixed mode only) |
+| `--gmd-sigma-scale` | 0.25 | Multiplier of the global (fixed) or local (adaptive) median distance |
 | `--gmd-num-samples` | 8 | Independent teacher mixture samples per supervised position |
 | `--gmd-context-chunk-size` | 8 | Contexts per FP32 computation chunk |
 | `--gmd-vocab-chunk-size` | 0 | Full vocabulary fast path; positive value streams vocabulary in two passes |
 
-Auto calibration projects only the teacher's top 8 tokens for up to 64
+Fixed-mode auto calibration projects only the teacher's top 8 tokens for up to 64
 evenly spaced supervised contexts per rank, pools positive finite pairwise
-DLA distances across ranks, and fixes sigma to 0.25 times their median on
+DLA distances across ranks, and fixes sigma to the configured scale times their median on
 the first informative batch. If there are no positive distances, calibration
 remains pending (the temporary sigma 0.01 is logged until resolution; useful
 for empty/degenerate batches). This is an initial heuristic, not a tuned
 bandwidth. The realized bandwidth and median are logged in `dla_metrics.jsonl`.
 An independent rank-seeded generator does not perturb the rollout RNG.
+
+For the adaptive v6 experiment, use `--gmd-bandwidth adaptive`
+`--gmd-sigma-scale 0.5 --gmd-num-samples 16`. Each supervised context
+uses its own median of positive finite pairwise DLA distances among its
+teacher top 8 tokens, multiplied by the sigma scale. That scalar is shared
+by every kernel in both mixtures and is not differentiated. Zero or
+nonfinite distances are ignored; if none remain, the globally calibrated
+sigma (or temporary 0.01 while calibration is pending) is used. The top 8
+only determine bandwidth, never truncate the vocabulary. No multi-scale
+objective or AMiD/LM changes are made. Fixed/v5 defaults and shell launchers
+remain unchanged.
 
 The implementation in `distillm/dla_gmd.py` computes Gaussian log kernels
 using matrix products, stable logsumexp, and a common sample-dependent
@@ -243,6 +255,13 @@ bash scripts/gpt2/dlakd/train_0.1B_1.5B_nolm.sh ./ 2012 1 8 0.0001 gmd_pilot
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 8 0.0001 gmd_direct \
   --gmd-sigma 0.03 --gmd-estimator direct --gmd-num-samples 16
 
+# v6: adaptive bandwidth with 16 samples and scale 0.5
+bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 16 0.0001 v6_adaptive_m16_s05 \
+  --gradient-accumulation-steps 2 --epochs 20 \
+  --gmd-bandwidth adaptive --gmd-num-samples 16 --gmd-sigma-scale 0.5 \
+  --hf-repo-id vohuutridung/DLA-KD \
+  --hf-folder gpt2-xl-to-base/v6_20epochs_gmd_amid_adaptive_m16_s05
+
 # Legacy FKL + geometric MMD (main/AMiD)
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh ./ 2012 1 16 0.0001 legacy \
   --dla-objective legacy --dla-geo-weight 2000
@@ -269,6 +288,12 @@ realized bandwidth/configuration. The discrete KL and posterior KL are
 diagnostics of the chain-rule estimator, not additional objectives. Undefined
 or nonfinite diagnostics are serialized as null. The ordinary training
 `kd_loss` retains the existing rank/microbatch averaging convention.
+Bandwidth diagnostics include token-weighted mean, standard deviation,
+min/max, p10/p50/p90, and fallback count/fraction. Quantiles pool actual
+supervised contexts across ranks per logging window. In adaptive mode
+`gmd_sigma` is the window mean, and `gmd_fallback_sigma` records the global
+reference. `gmd_geometry_ratio` is the ratio of pooled posterior KL to
+pooled discrete KL (not a gradient ratio).
 
 CPU reference/gradient tests (including AMiD, fixed samples, streaming
 vocabulary, mask and limiting-behavior checks):
@@ -286,7 +311,8 @@ training, model forward or actual student parameter updates):
 
 ```bash
 python tools/benchmark_dla_gmd.py --device cuda --vocab 50257 --hidden 1600 \
-  --components 97 --contexts 32 --num-samples 8 --context-chunk 8
+  --components 97 --contexts 32 --num-samples 16 --context-chunk 8 \
+  --bandwidth adaptive --sigma-scale 0.5
 ```
 
 It reports median forward/backward times and incremental peak allocated
@@ -305,7 +331,7 @@ bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
   ./ 2012 1 16 0.0001 stress \
   --gradient-accumulation-steps 2 --epochs 1 --total-iters 2 \
   --train-num 64 --dev-num 8 --eval-batch-size 4 \
-  --gmd-estimator chain --gmd-num-samples 8 --gmd-sigma-scale 0.25 \
+  --gmd-estimator chain --gmd-bandwidth adaptive --gmd-num-samples 16 --gmd-sigma-scale 0.5 \
   --gmd-context-chunk-size 8 --gmd-vocab-chunk-size 0 \
   --save-interval 2 --eval-interval 2 --log-interval 1 --mid-log-num 2 \
   --save "$STRESS_DIR"

@@ -280,10 +280,12 @@ def add_dla_args(parser: argparse.ArgumentParser):
                        help="DLA distillation objective (legacy = FKL + beta_geo * MMD)")
     group.add_argument("--gmd-estimator", choices=["chain", "direct"], default="chain",
                        help="KL chain-rule variance reduction or direct Monte Carlo estimate")
+    group.add_argument("--gmd-bandwidth", choices=["fixed", "adaptive"], default="fixed",
+                       help="fixed run-wide bandwidth (v5) or teacher top-token median per context (v6)")
     group.add_argument("--gmd-sigma", type=float, default=None,
-                       help="fixed Gaussian bandwidth (default: calibrate on the first informative batch)")
+                       help="explicit fixed Gaussian bandwidth (fixed mode only; otherwise auto-calibrate)")
     group.add_argument("--gmd-sigma-scale", type=float, default=0.25,
-                       help="multiply the calibrated median top-token DLA distance by this factor")
+                       help="multiply the global (fixed) or per-context (adaptive) median DLA distance by this factor")
     group.add_argument("--gmd-num-samples", type=int, default=8,
                        help="teacher Gaussian-mixture samples per supervised position")
     group.add_argument("--gmd-context-chunk-size", type=int, default=8,

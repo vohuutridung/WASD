@@ -121,8 +121,8 @@ class PipelineTests(unittest.TestCase):
         torch.manual_seed(7)
         config = dict(vocab_size=23, n_positions=16, n_head=2, bos_token_id=0, eos_token_id=1)
         trainer = load_training_functions()
-        for accumulation in (1, 2):
-            with self.subTest(accumulation=accumulation), tempfile.TemporaryDirectory() as save:
+        for accumulation, bandwidth in ((1, "fixed"), (2, "fixed"), (1, "adaptive"), (2, "adaptive")):
+            with self.subTest(accumulation=accumulation, bandwidth=bandwidth), tempfile.TemporaryDirectory() as save:
                 teacher = GPT2LMHeadModel(GPT2Config(n_embd=16, n_layer=2, **config))
                 student = GPT2LMHeadModel(GPT2Config(n_embd=8, n_layer=1, **config))
                 optimizer = torch.optim.SGD(student.parameters(), lr=.001)
@@ -133,7 +133,9 @@ class PipelineTests(unittest.TestCase):
                     amid_div_order="pr", amid_alpha=-5., amid_lam=.5, amid_div_name="fkl",
                     batch_size=2, num_workers=0, lm_data_dir="tiny", lm_coef=1.,
                     seed=10, dla_objective="gmd", dla_geo_weight=1., dla_eps=1e-8,
-                    gmd_sigma=None, gmd_sigma_scale=.25, gmd_num_samples=4,
+                    gmd_sigma=None, gmd_bandwidth=bandwidth,
+                    gmd_sigma_scale=.5 if bandwidth == "adaptive" else .25,
+                    gmd_num_samples=16 if bandwidth == "adaptive" else 4,
                     gmd_context_chunk_size=2, gmd_vocab_chunk_size=0, gmd_estimator="chain",
                     save=save, gradient_accumulation_steps=accumulation, student_temp=2.,
                     kd_ratio=1., init_threshold=0., replay_ratio="decreasing",
@@ -155,12 +157,20 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual([r["global_step"] for r in records], [1, 2])
                 self.assertEqual([r["micro_step"] for r in records], [accumulation, 2*accumulation])
                 self.assertEqual([r["micro_batches_per_rank"] for r in records], [accumulation]*2)
-                self.assertTrue(all(r["gmd_sigma_source"] == "calibrated" for r in records))
-                self.assertEqual(records[0]["gmd_sigma"], records[1]["gmd_sigma"])
+                self.assertTrue(all(r["gmd_bandwidth"] == bandwidth for r in records))
+                if bandwidth == "fixed":
+                    self.assertTrue(all(r["gmd_sigma_source"] == "calibrated" for r in records))
+                    self.assertEqual(records[0]["gmd_sigma"], records[1]["gmd_sigma"])
+                else:
+                    self.assertTrue(all(r["gmd_sigma_source"] == "adaptive" for r in records))
+                    self.assertTrue(all(r["gmd_sigma_std"] > 0 for r in records))
+                    self.assertTrue(all(r["gmd_num_samples"] == 16 and r["gmd_sigma_scale"] == .5 for r in records))
+                    self.assertTrue(all(r["gmd_sigma_fallback_fraction"] == 0 for r in records))
                 for r in records:
                     self.assertTrue(math.isfinite(r["gmd_loss"]))
                     self.assertTrue(math.isfinite(r["gmd_grad_kd_rms"]))
                     self.assertEqual(r["dla_target"], "amid")
+                    self.assertAlmostEqual(r["gmd_geometry_ratio"], r["gmd_posterior_kl"]/r["gmd_discrete_fkl"])
                 self.assertTrue((Path(save) / "2" / "config.json").exists())
                 checkpoints = [json.loads(x) for x in (Path(save) / "checkpoint_metrics.jsonl").read_text().splitlines()]
                 self.assertEqual(checkpoints, [{"step": 2, "rougeL": 1.0}])

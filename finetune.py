@@ -278,22 +278,26 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
             was_pending = gmd_state.sigma is None
             sigma = gmd_state.resolve(teacher_logits, labels, features, args.dla_eps)
             if was_pending and gmd_state.sigma is not None:
-                message = (f"GMD calibrated sigma={sigma:.8g} "
+                label = "fallback sigma" if gmd_state.bandwidth == "adaptive" else "sigma"
+                message = (f"GMD calibrated {label}={sigma:.8g} "
                            f"(median DLA distance={gmd_state.median_distance:.8g}, "
                            f"scale={args.gmd_sigma_scale})")
                 print_rank(message)
                 if args.save:
                     save_rank(message, os.path.join(args.save, "log.txt"))
-            loss, stats = dla_gmd(
+            loss, stats, sigmas, sigma_fallbacks = dla_gmd(
                 logits, teacher_logits, labels, features, sigma=sigma,
                 num_samples=args.gmd_num_samples,
                 context_chunk=args.gmd_context_chunk_size, vocab_chunk=args.gmd_vocab_chunk_size,
                 eps=args.dla_eps, student_temp=args.student_temp,
                 amid_alpha=args.amid_alpha, amid_lam=args.amid_lam if "amid" in args.type else 0.0,
                 estimator=args.gmd_estimator, generator=gmd_state.rng(logits.device), return_stats=True,
+                adaptive_scale=gmd_state.sigma_scale if gmd_state.bandwidth == "adaptive" else None,
+                return_bandwidth_stats=True,
             )
             if loss_details is not None:
-                loss_details.update(gmd_stats=stats, gmd_sigma=sigma)
+                loss_details.update(gmd_stats=stats, gmd_sigma=sigma,
+                                    gmd_sigmas=sigmas, gmd_sigma_fallbacks=sigma_fallbacks)
             return loss
         result = dlakd(
             logits, teacher_logits, labels, features,
@@ -415,11 +419,13 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
     gmd_state = None
     if use_gmd:
-        gmd_state = GMDState(args.gmd_sigma, args.gmd_sigma_scale, seed=args.seed + dp_rank + 104729)
+        gmd_state = GMDState(args.gmd_sigma, args.gmd_sigma_scale, seed=args.seed + dp_rank + 104729,
+                             bandwidth=args.gmd_bandwidth)
         if args.gmd_num_samples <= 0 or args.gmd_context_chunk_size <= 0 or args.gmd_vocab_chunk_size < 0:
             raise ValueError("Invalid GMD sampling/chunk configuration")
         print_rank(f"GMD estimator={args.gmd_estimator}, samples={args.gmd_num_samples}, "
-                   f"sigma={args.gmd_sigma if args.gmd_sigma is not None else 'auto'}, "
+                   f"bandwidth={gmd_state.bandwidth}, sigma={args.gmd_sigma if args.gmd_sigma is not None else 'auto'}, "
+                   f"sigma_scale={args.gmd_sigma_scale}, "
                    f"context_chunk={args.gmd_context_chunk_size}, vocab_chunk={args.gmd_vocab_chunk_size}")
     def new_dla_window():
         return GMDWindow(args.gmd_num_samples) if use_gmd else DLAWindow(args.dla_geo_weight)
@@ -438,7 +444,14 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     def flush_dla_window(partial=False):
         nonlocal dla_window
-        metrics = dla_window.summary()
+        if use_gmd and gmd_state.bandwidth == "adaptive" and dp_world_size > 1:
+            # Exact token-level quantiles across uneven rank batches, once
+            # per log window rather than one object collective per microbatch.
+            gathered = [None] * dp_world_size
+            dist.all_gather_object(gathered, dla_window.sigmas, group=dp_group)
+            metrics = dla_window.summary([s for rank_sigmas in gathered for s in rank_sigmas])
+        else:
+            metrics = dla_window.summary()
         metrics.update(last_dla_info)
         metrics.update(
             micro_step_start=last_dla_info["micro_step"] - dla_window.micro_batches + 1,
@@ -458,8 +471,13 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             metrics.update(
                 gmd_estimator=args.gmd_estimator,
                 gmd_num_samples=args.gmd_num_samples,
-                gmd_sigma=gmd_state.sigma if gmd_state.sigma is not None else metrics["gmd_sigma_max"],
-                gmd_sigma_source=gmd_state.source,
+                gmd_bandwidth=gmd_state.bandwidth,
+                gmd_sigma=metrics["gmd_sigma_mean"] if gmd_state.bandwidth == "adaptive" else (
+                    gmd_state.sigma if gmd_state.sigma is not None else metrics["gmd_sigma_max"]),
+                gmd_sigma_source="adaptive" if gmd_state.bandwidth == "adaptive" else gmd_state.source,
+                gmd_fallback_sigma=(gmd_state.sigma if gmd_state.sigma is not None else 0.01)
+                    if gmd_state.bandwidth == "adaptive" else None,
+                gmd_fallback_sigma_source=gmd_state.source if gmd_state.bandwidth == "adaptive" else None,
                 gmd_calibration_median=gmd_state.median_distance,
                 gmd_sigma_scale=args.gmd_sigma_scale,
                 gmd_context_chunk_size=args.gmd_context_chunk_size,
@@ -471,8 +489,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         dla_window = new_dla_window()
         if use_gmd:
             keys = ("gmd_loss", "gmd_direct_mc", "gmd_discrete_fkl", "gmd_posterior_kl",
-                    "gmd_sigma", "gmd_mc_variance", "gmd_direct_mc_variance", "gmd_grad_kd_rms",
-                    "gmd_negative_fraction")
+                    "gmd_geometry_ratio", "gmd_sigma", "gmd_sigma_std", "gmd_sigma_p10",
+                    "gmd_sigma_p50", "gmd_sigma_p90", "gmd_sigma_fallback_fraction",
+                    "gmd_mc_variance", "gmd_direct_mc_variance", "gmd_grad_kd_rms", "gmd_negative_fraction")
             return " | ".join(f"{key}: {metrics[key]:.6g}" if metrics[key] is not None else f"{key}: n/a" for key in keys)
         keys = ("dla_fkl", "dla_geo", "dla_weighted_geo", "dla_loss_ratio",
                 "dla_grad_fkl_rms", "dla_grad_geo_rms", "dla_grad_weighted_geo_rms",
@@ -587,9 +606,13 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             if use_dlakd:
                 # One collective for losses and additive token-level gradient moments.
                 if use_gmd:
-                    details = loss_details["gmd_stats"]
+                    details = torch.cat([loss_details["gmd_stats"],
+                                         loss_details["gmd_sigma_fallbacks"].reshape(1)])
                     dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
-                    dla_window.add(details.tolist(), loss_details["gmd_sigma"])
+                    totals = details.tolist()
+                    sigmas = (loss_details["gmd_sigmas"].tolist() if gmd_state.bandwidth == "adaptive"
+                              else loss_details["gmd_sigma"])
+                    dla_window.add(totals[:10], sigmas, totals[10])
                 else:
                     details = torch.cat([torch.stack([loss_details["dla_fkl"], loss_details["dla_geo"]]),
                                          loss_details["grad_stats"]])
