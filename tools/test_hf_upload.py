@@ -175,7 +175,7 @@ class HfApi:
     def test_gmd_stress_flags_reach_training_without_upload(self):
         run = self.root / "stress"
         flags = {
-            "--gmd-estimator": "chain", "--gmd-num-samples": "16",
+            "--gmd-estimator": "chain", "--gmd-interp": "0.5", "--gmd-num-samples": "16",
             "--gmd-bandwidth": "adaptive", "--gmd-sigma-scale": "0.5", "--gmd-context-chunk-size": "8",
             "--gmd-vocab-chunk-size": "0", "--gradient-accumulation-steps": "2",
             "--epochs": "1", "--total-iters": "2", "--train-num": "64",

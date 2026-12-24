@@ -170,8 +170,13 @@ def _log_kernel(phi, anchors, noise, indices, start, sigma):
     return kernel
 
 
-def _estimate(log_p, log_r, kernel_blocks, estimator):
+def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0):
     """Compute per-context estimates and exact per-sample logit derivatives.
+
+    The objective is (1-interp) * KL(p||r) + interp * GMD, which by the KL
+    chain rule equals KL(p||r) - interp * E_z KL(p(v|z)||r(v|z)). The discrete
+    KL is exact, so only the interp-weighted part carries sampling noise.
+    Contexts with infinite discrete KL use pure GMD, whatever interp is.
 
     kernel_blocks is a callable yielding (start, kernel); it is replayed for
     posterior moments after the global mixture log normalizers are known.
@@ -199,16 +204,22 @@ def _estimate(log_p, log_r, kernel_blocks, estimator):
         post_p, post_r = log_post_p.exp(), log_post_r.exp()
         # If a token has zero teacher mass it contributes zero posterior KL.
         correction += torch.where(post_p > 0, post_p * (log_post_p - log_post_r), 0.0).sum(-1)
-        chain_grad = (r[:, start:end] - p[:, start:end]) + (post_p - post_r).mean(1)
+        fkl_grad = r[:, start:end] - p[:, start:end]
+        chain_grad = fkl_grad + interp * (post_p - post_r).mean(1)
         direct_grad = r[:, start:end] - post_r.mean(1)
+        if interp != 1.0:
+            direct_grad = torch.where(chain_valid[:, None], (1.0 - interp) * fkl_grad + interp * direct_grad, direct_grad)
         grad[:, start:end] = torch.where(use_chain[:, None], chain_grad, direct_grad)
-    chain = fkl[:, None] - correction
-    samples = torch.where(use_chain[:, None], chain, direct)
+    chain = fkl[:, None] - interp * correction
+    selected_direct = direct
+    if interp != 1.0:
+        selected_direct = torch.where(chain_valid[:, None], (1.0 - interp) * fkl[:, None] + interp * direct, direct)
+    samples = torch.where(use_chain[:, None], chain, selected_direct)
     loss = samples.mean(-1)
     m = samples.shape[-1]
     var = samples.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
     direct_var = direct.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
-    # [sum GMD, sum direct MC, sum discrete FKL, sum posterior KL, sum variance
+    # [sum objective (GMD at interp=1), sum direct MC, sum discrete FKL, sum posterior KL, sum variance
     #  of selected estimator mean, direct variance, negative estimates, fallbacks]
     stats = torch.stack((loss.sum(), direct.mean(-1).sum(), fkl.sum(),
                          correction.mean(-1).sum(), var.sum(), direct_var.sum(),
@@ -220,7 +231,7 @@ class _GMDLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, teacher_logits, mask, features, sigma, num_samples,
                 context_chunk, vocab_chunk, eps, temperature, alpha, lam, estimator,
-                generator, fixed_samples, adaptive_scale):
+                generator, fixed_samples, adaptive_scale, interp):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n, vocab = positions.numel(), logits.shape[-1]
@@ -274,7 +285,7 @@ class _GMDLoss(torch.autograd.Function):
                         for vstart in range(0, vocab, vocab_chunk):
                             phi = _project(a, weight[vstart:vstart + vocab_chunk])
                             yield vstart, _log_kernel(phi, anchors, noise, indices, vstart, chunk_sigma)
-                _, grad, moments = _estimate(log_p, log_r, blocks, estimator)
+                _, grad, moments = _estimate(log_p, log_r, blocks, estimator, interp)
                 if lam:
                     grad = _assistant_pullback(grad, log_q.exp(), q_share)
                 grad = grad / temperature
@@ -301,15 +312,18 @@ class _GMDLoss(torch.autograd.Function):
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(positions.numel(), start + ctx.chunk_size)
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return (result,) + (None,) * 15
+        return (result,) + (None,) * 16
 
 
 def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
             context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
             amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
             return_stats=False, fixed_samples=None, adaptive_scale=None,
-            return_bandwidth_stats=False):
+            return_bandwidth_stats=False, interp=1.0):
     """Mean GMD with full vocabulary and teacher-only Monte Carlo samples.
+
+    interp in [0, 1] selects (1-interp) * KL(p||r) + interp * GMD: 1 is GMD
+    (default), 0 is the discrete KL on the same (AMiD or student) target.
 
     fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons.
     adaptive_scale enables per-context bandwidth; sigma is then the fallback.
@@ -328,6 +342,8 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         raise ValueError("student_temp must be finite and positive")
     if not math.isfinite(amid_alpha) or not math.isfinite(amid_lam) or not 0 <= amid_lam <= 1:
         raise ValueError("GMD requires finite AMiD alpha and lambda in [0, 1]")
+    if not math.isfinite(interp) or not 0 <= interp <= 1:
+        raise ValueError("gmd_interp must be finite and in [0, 1]")
     if estimator not in {"chain", "direct"}:
         raise ValueError("GMD estimator must be chain or direct")
     n = int(labels.ne(-100).sum())
@@ -344,7 +360,7 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
     loss, stats, bandwidths, bandwidth_fallbacks = _GMDLoss.apply(
         logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
         context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
-        amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale,
+        amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale, interp,
     )
     if return_bandwidth_stats:
         return loss, stats, bandwidths, bandwidth_fallbacks

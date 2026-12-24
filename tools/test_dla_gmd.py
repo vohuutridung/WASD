@@ -34,7 +34,7 @@ class GMDTests(unittest.TestCase):
         self.samples = (torch.multinomial(p, self.m, replacement=True),
                         torch.randn(4, self.m, 5, dtype=torch.double))
 
-    def reference(self, logits, sigma, estimator, temperature=1., alpha=-5., lam=0., samples=None):
+    def reference(self, logits, sigma, estimator, temperature=1., alpha=-5., lam=0., samples=None, interp=1.):
         """Independent dense direct-distance/autograd reference."""
         log_p = self.teacher.detach()[self.mask].log_softmax(-1)
         log_q = (logits[self.mask] / temperature).log_softmax(-1)
@@ -60,12 +60,13 @@ class GMDTests(unittest.TestCase):
         k = -(z[:, :, None, :] - phi[:, None, :, :]).square().sum(-1)/(2*sigma**2)
         log_joint_p, log_joint_r = log_p[:, None, :] + k, log_r[:, None, :] + k
         log_P, log_Q = log_joint_p.logsumexp(-1), log_joint_r.logsumexp(-1)
+        fkl = (log_p.exp()*(log_p-log_r)).sum(-1).mean()
         if estimator == "direct":
-            return (log_P-log_Q).mean()
+            return (1-interp)*fkl + interp*(log_P-log_Q).mean()
         log_post_p = log_joint_p - log_P.unsqueeze(-1)
         log_post_r = log_joint_r - log_Q.unsqueeze(-1)
-        return (log_p.exp()*(log_p-log_r)).sum(-1).mean() - (
-            log_post_p.exp()*(log_post_p-log_post_r)).sum(-1).mean()
+        gmd_value = fkl - (log_post_p.exp()*(log_post_p-log_post_r)).sum(-1).mean()
+        return (1-interp)*fkl + interp*gmd_value
 
     def loss(self, **kwargs):
         opts = dict(sigma=0.1, num_samples=self.m, fixed_samples=self.samples)
@@ -93,6 +94,47 @@ class GMDTests(unittest.TestCase):
                             self.assertFalse(stats.requires_grad)
         self.assertIsNone(self.teacher.grad)
         self.assertIsNone(self.features.unembedding.grad)
+
+    def test_interpolation_dense_value_gradient_and_chunks(self):
+        for estimator in ("chain", "direct"):
+            for interp in (0., .25, .5, .75, 1.):
+                for lam in (0., .5):
+                    expected = self.reference(self.logits, .3, estimator, 2., -5., lam, interp=interp)
+                    expected_grad = torch.autograd.grad(expected, self.logits)[0]
+                    for c, v in ((1, 0), (3, 2)):
+                        with self.subTest(estimator=estimator, interp=interp, lam=lam, c=c, v=v):
+                            actual, stats = self.loss(sigma=.3, estimator=estimator, student_temp=2., amid_lam=lam,
+                                                      interp=interp, context_chunk=c, vocab_chunk=v, return_stats=True)
+                            grad, = torch.autograd.grad(actual, self.logits)
+                            torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(grad, expected_grad, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(stats[1]/4, actual)
+                            if estimator == "chain":
+                                # loss = discrete KL - interp * posterior KL
+                                torch.testing.assert_close(stats[1], stats[3] - interp*stats[4])
+
+    def test_interpolation_endpoints_and_noise(self):
+        lp = self.teacher.detach()[self.mask].log_softmax(-1)
+        lq = self.logits[self.mask].log_softmax(-1)
+        fkl = (lp.exp()*(lp-lq)).sum(-1).mean()
+        for estimator in ("chain", "direct"):
+            zero, stats = self.loss(sigma=.5, estimator=estimator, interp=0., return_stats=True)
+            torch.testing.assert_close(zero, fkl)
+            torch.testing.assert_close(stats[5], torch.zeros_like(stats[5]), atol=1e-25, rtol=0)
+            # The default is exactly the original GMD objective and gradient.
+            default, one = self.loss(estimator=estimator), self.loss(estimator=estimator, interp=1.)
+            self.assertTrue(torch.equal(default, one))
+            self.assertTrue(torch.equal(torch.autograd.grad(default, self.logits)[0],
+                                        torch.autograd.grad(one, self.logits)[0]))
+        full = self.loss(sigma=.5, return_stats=True)[1][5]
+        half = self.loss(sigma=.5, interp=.5, return_stats=True)[1][5]
+        torch.testing.assert_close(half, full/4)
+
+    def test_interpolation_gradcheck(self):
+        fn = lambda logits: gmd.dla_gmd(
+            logits, self.teacher, self.labels, self.features, sigma=.15, interp=.5,
+            num_samples=self.m, fixed_samples=self.samples, student_temp=2., amid_lam=.5, vocab_chunk=3)
+        self.assertTrue(torch.autograd.gradcheck(fn, (self.logits,), eps=1e-6, atol=1e-6, rtol=1e-4))
 
     def test_gradcheck_with_fixed_samples(self):
         fn = lambda logits: gmd.dla_gmd(
@@ -206,7 +248,14 @@ class GMDTests(unittest.TestCase):
                                   return_stats=True, vocab_chunk=3)
         torch.testing.assert_close(actual, expected)
         self.assertEqual(stats[8].item(), 4)
-        self.assertTrue(torch.isfinite(torch.autograd.grad(actual, student)[0]).all())
+        grad, = torch.autograd.grad(actual, student)
+        self.assertTrue(torch.isfinite(grad).all())
+        # The discrete KL is infinite here, so interpolation keeps pure GMD.
+        for estimator in ("chain", "direct"):
+            mixed = gmd.dla_gmd(student, teacher, self.labels, self.features, sigma=sigma, interp=.5,
+                                fixed_samples=(indices, noise), num_samples=self.m, estimator=estimator)
+            torch.testing.assert_close(mixed, expected)
+            torch.testing.assert_close(torch.autograd.grad(mixed, student)[0], grad)
 
     def test_empty_and_zero_geometry(self):
         empty = torch.full_like(self.labels, -100)
@@ -345,7 +394,7 @@ class GMDTests(unittest.TestCase):
     def test_invalid_parameters(self):
         for kwargs in ({"sigma": 0.}, {"num_samples": 0}, {"student_temp": 0.},
                        {"context_chunk": 0}, {"vocab_chunk": -1}, {"estimator": "bad"},
-                       {"amid_lam": 1.1}):
+                       {"amid_lam": 1.1}, {"interp": -.1}, {"interp": 1.1}, {"interp": float("nan")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.loss(**kwargs)
 

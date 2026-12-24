@@ -280,6 +280,8 @@ def add_dla_args(parser: argparse.ArgumentParser):
                        help="DLA distillation objective (legacy = FKL + beta_geo * MMD)")
     group.add_argument("--gmd-estimator", choices=["chain", "direct"], default="chain",
                        help="KL chain-rule variance reduction or direct Monte Carlo estimate")
+    group.add_argument("--gmd-interp", type=float, default=1.0,
+                       help="s in (1-s) * KL + s * GMD, in [0, 1] (1 = pure GMD, 0 = KL on the selected distribution)")
     group.add_argument("--gmd-bandwidth", choices=["fixed", "adaptive"], default="fixed",
                        help="fixed run-wide bandwidth (v5) or teacher top-token median per context (v6)")
     group.add_argument("--gmd-sigma", type=float, default=None,

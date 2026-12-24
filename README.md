@@ -190,12 +190,39 @@ plain log-mixture-ratio estimator. If the discrete KL is infinite due to
 support mismatch, the chain estimator falls back to the direct estimator
 for those contexts. Finite-M estimates can be negative; they are not clamped.
 
+### Interpolating between KL and GMD
+
+`--gmd-interp s` trains on
+
+```
+L_s = (1-s) * KL(p||r) + s * GMD = KL(p||r) - s * E_z KL(rho_p(.|z)||rho_r(.|z))
+```
+
+The default `s=1` is the pure GMD objective above. Lower values penalize
+confusions between tokens with similar DLA signatures more strongly. The
+discrete KL is exact, so with the chain estimator the Monte Carlo variance
+of the loss scales with `s^2`. Contexts whose discrete KL is infinite keep
+pure GMD. `s=0` is KL on the selected target (the AMiD assistant in main),
+but still pays the kernel cost for diagnostics.
+
+`gmd_loss` in the logs is `L_s`; `gmd_discrete_fkl` and `gmd_posterior_kl`
+are unweighted, so pure GMD is their difference. `gmd_interp` is recorded too.
+
+`scripts/gpt2/dlakd/train.sh` runs v7: the v6 configuration with `s=0.5`
+(an untuned starting point). To tune, list values; each is a full
+sequential training with its own run directory and HF folder:
+
+```bash
+GMD_INTERPS="0.25 0.5 0.75" bash scripts/gpt2/dlakd/train.sh
+```
+
 ### Default bandwidth, memory and sampling
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--dla-objective` | `gmd` | `legacy` restores original FKL + MMD |
 | `--gmd-estimator` | `chain` | KL chain-rule or `direct` Monte Carlo |
+| `--gmd-interp` | 1.0 | `s` in `(1-s) * KL(p\|\|r) + s * GMD`, in [0, 1]; 1 is pure GMD, 0 is KL |
 | `--gmd-bandwidth` | `fixed` | `adaptive` selects a separate teacher-only bandwidth per supervised context |
 | `--gmd-sigma` | auto | Explicit fixed positive bandwidth (fixed mode only) |
 | `--gmd-sigma-scale` | 0.25 | Multiplier of the global (fixed) or local (adaptive) median distance |
@@ -273,10 +300,11 @@ GMD is the Python default, so no objective-specific flags are required.
 Default GMD local names include a `gmd` tag instead of a beta tag. Use a
 distinct `SAVE_NAME` or `--save` for separate GMD experiments, and pass
 `--dla-objective legacy --dla-geo-weight BETA` to run the legacy loss.
-The current `train.sh` uploads to `gpt2-xl-to-base/v5_20epochs_gmd_amid`.
+The current `train.sh` uploads to
+`gpt2-xl-to-base/v7_20epochs_gmd_amid_adaptive_m16_s05_interp<s>`.
 Evaluation is currently commented out in `run_all.sh`; its separate
 `eval.sh` still points to the legacy v4 folder. If evaluating GMD, pass the
-v5 folder to `scripts/gpt2/eval/run_eval.sh`. The HF_TOKEN placeholder in
+v7 folder to `scripts/gpt2/eval/run_eval.sh`. The HF_TOKEN placeholder in
 `run_all.sh` must be replaced or the authenticated launcher run directly.
 
 GMD uses the existing `dla_metrics.jsonl` and `log.txt` so checkpoint
