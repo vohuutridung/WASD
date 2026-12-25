@@ -21,16 +21,27 @@ set -e
 #   --hf-repo-id vohuutridung/DLA-KD \
 #   --hf-folder gpt2-xl-to-base/v5_20epochs_gmd_amid
 
-# v6
+# # v6
+# bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
+#   ./ 2012 1 16 0.0001 v6 \
+#   --gradient-accumulation-steps 2 \
+#   --epochs 20 \
+#   --gmd-estimator chain \
+#   --gmd-bandwidth adaptive \
+#   --gmd-num-samples 16 \
+#   --gmd-sigma-scale 0.5 \
+#   --gmd-context-chunk-size 8 \
+#   --gmd-vocab-chunk-size 0 \
+#   --hf-repo-id vohuutridung/DLA-KD \
+#   --hf-folder gpt2-xl-to-base/v6_20epochs_gmd_amid_adaptive_m16_s05
+
+# v7
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
-  ./ 2012 1 16 0.0001 v6 \
+  ./ 2012 1 16 0.0001 v7 \
   --gradient-accumulation-steps 2 \
   --epochs 20 \
-  --gmd-estimator chain \
   --gmd-bandwidth adaptive \
   --gmd-num-samples 16 \
-  --gmd-sigma-scale 0.5 \
-  --gmd-context-chunk-size 8 \
-  --gmd-vocab-chunk-size 0 \
+  --gmd-sigma-scale 0.25 \
   --hf-repo-id vohuutridung/DLA-KD \
-  --hf-folder gpt2-xl-to-base/v6_20epochs_gmd_amid_adaptive_m16_s05
+  --hf-folder gpt2-xl-to-base/v7_20epochs_gmd_amid_adaptive_m16_s025

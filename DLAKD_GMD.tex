@@ -1,0 +1,238 @@
+% !TeX program = xelatex
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=25mm,headheight=15pt]{geometry}
+\usepackage{fontspec,amsmath,amssymb,booktabs,xcolor,fancyhdr}
+\setmainfont[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]{texgyrepagella}
+\setsansfont[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]{texgyreheros}
+\definecolor{ink}{HTML}{134E58}
+\usepackage[colorlinks=true,allcolors=ink]{hyperref}
+\renewcommand{\refname}{Tài liệu tham khảo}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{ink} DLAKD \quad / \quad ĐỀ XUẤT NGHIÊN CỨU}
+\fancyhead[R]{\small\sffamily Chưng cất tri thức cho mô hình ngôn ngữ}
+\fancyfoot[C]{\small\thepage}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\linespread{1.07}
+\setlength{\emergencystretch}{3em}
+\newcommand{\KL}{D_{\mathrm{KL}}}
+\newcommand{\E}{\mathbb E}
+\newcommand{\V}{\mathcal V}
+\newcommand{\R}{\mathbb R}
+\newcommand{\G}{\mathcal L_{\mathrm{GMD}}}
+\newcommand{\topic}[1]{\section[#1]{\color{ink}#1}}
+\begin{document}
+{\LARGE\bfseries\color{ink} Chưng cất tri thức bằng phân phối hỗn hợp Gaussian trong không gian đóng góp logit\par}
+\medskip
+\textbf{Tóm tắt.}
+Khi mô hình học sinh gán thiếu xác suất cho một token, phần xác suất dư có thể tập trung vào nhiều phương án thay thế khác nhau. Liệu ta có thể phân biệt các sai lệch này dựa trên cách mô hình giáo viên hình thành dự đoán? Chúng tôi đề xuất dùng đóng góp trực tiếp của từng thành phần Transformer vào logit để xác định vị trí của mỗi token trong một không gian phụ thuộc ngữ cảnh. Mỗi vị trí trở thành tâm của một phân phối Gaussian. Hai tập trọng số xác suất trên từ vựng tạo ra hai mật độ liên tục trên cùng không gian. Mục tiêu chưng cất là độ phân kỳ Kullback--Leibler (KL) giữa hai mật độ đó. Quy tắc dây chuyền của KL cho phép xác định chính xác phần sai khác bị loại bỏ khi làm trơn, đồng thời gợi ý một cách ước lượng mục tiêu. Nghiên cứu sẽ kiểm tra liệu cấu trúc đóng góp logit có cải thiện chất lượng sinh văn bản so với KL trên token và các phép làm trơn đối chứng hay không.
+
+\topic{Động cơ và câu hỏi nghiên cứu}
+Xét một tiền tố $x$ và ba token $A,B,C$. Giả sử giáo viên dự đoán $p$ và hai học sinh dự đoán $q^{(1)},q^{(2)}$ theo thứ tự $(A,B,C)$ như sau.
+\[
+ p=(0{,}8;0{,}1;0{,}1),\quad
+ q^{(1)}=(0{,}6;0{,}3;0{,}1),\quad
+ q^{(2)}=(0{,}6;0{,}1;0{,}3).
+\]
+Cả hai học sinh đều gán thiếu $0{,}2$ cho $A$. Vì $p_B=p_C$, hoán đổi hai xác suất cuối giữ nguyên $\KL(p\|q^{(i)})$. Tuy nhiên, giả sử cùng một nhóm thành phần của giáo viên ủng hộ $A$ và $B$, còn $C$ nhận phần lớn tín hiệu từ nhóm khác. Khi đó, ta có lý do để khảo sát một tiêu chuẩn cho phép chuyển xác suất từ $A$ sang $B$ với mức phạt thấp hơn chuyển sang $C$.
+
+Giả thuyết trung tâm là sự tương đồng về đóng góp logit có thể phản ánh khả năng thay thế giữa các token trong một số ngữ cảnh. Đây là giả thuyết thực nghiệm. Hai token có thể nhận tín hiệu nội bộ tương tự nhau nhưng biểu thị hai con số hoặc hai thực thể khác nhau.
+
+\textbf{Ba câu hỏi nghiên cứu.} (i) Phần thông tin nào của giáo viên được giữ lại khi so sánh các phân phối qua không gian đóng góp logit? (ii) Việc điều chỉnh mức làm trơn theo ngữ cảnh có giúp duy trì khả năng phân biệt token? (iii) Nếu chất lượng sinh tăng, mức tăng đến từ hình học của giáo viên, từ phân phối trợ giúp hay từ tác dụng làm trơn nói chung?
+
+\newpage
+\topic{Từ trạng thái của giáo viên đến tọa độ token}
+\textbf{Phân phối dự đoán.}
+Gọi $\V$ là từ vựng chung có $N$ token. Tại $x$, ký hiệu $a_v$ và $b_v$ lần lượt là logit của giáo viên cố định và học sinh có tham số $\theta$ cho token $v$. Ta lược bỏ $x$ trong các công thức khi ngữ cảnh đã rõ.
+\begin{equation}
+ p_v=\frac{\exp(a_v)}{\sum_{u\in\V}\exp(a_u)},\qquad
+ q_v=\frac{\exp(b_v/T)}{\sum_{u\in\V}\exp(b_u/T)}.
+\end{equation}
+Nhiệt độ $T>0$ điều chỉnh độ tập trung của học sinh. Với $T>1$, tỉ số xác suất giữa hai token có logit khác nhau tiến gần $1$ hơn. Giáo viên giữ nhiệt độ bằng $1$.
+
+\textbf{Phân rã dòng dư.}
+Với Transformer kiểu GPT-2 gồm $L$ khối, trạng thái trước lớp chuẩn hóa cuối tại vị trí dự đoán là tổng của $R=2L+1$ vectơ trong $\R^d$,
+\begin{equation}
+ h=\sum_{j=0}^{R-1}c_j,\qquad
+ c_0=h_{\mathrm{in}},\quad c_{2\ell-1}=o_\ell^{\mathrm{attn}},\quad
+ c_{2\ell}=o_\ell^{\mathrm{mlp}}\quad(1\leq\ell\leq L).
+\end{equation}
+Ở đây $d$ là chiều ẩn, $h_{\mathrm{in}}$ là đầu vào khối đầu tiên, còn hai vectơ $o_\ell$ là các phần được cộng vào dòng dư bởi cơ chế chú ý và mạng truyền thẳng trong khối $\ell$.
+
+\textbf{Đóng góp trực tiếp vào logit (Direct Logit Attribution, DLA).}
+Đặt $H(y)=y-\frac{1}{d}(\sum_i y_i)\mathbf 1$, với $\mathbf 1$ là vectơ toàn số một. Để phân rã LayerNorm, ta dùng chung độ lệch chuẩn tính từ toàn bộ $h$,
+\begin{equation}
+ s_h=\sqrt{\|H(h)\|_2^2/d+\epsilon_{\rm LN}},\qquad
+ u_j=\gamma\odot H(c_j)/s_h,\qquad D_{jv}=w_v^\top u_j.
+\end{equation}
+$\gamma$ là hệ số co giãn của LayerNorm, $\odot$ là phép nhân từng phần tử, $\epsilon_{\rm LN}>0$ ổn định mẫu số và $w_v$ là vectơ chiếu đầu ra của token $v$. Do $H$ tuyến tính, $\sum_j D_{jv}$ khôi phục logit sau khi loại các hạng dịch từ LayerNorm và đầu ra. $D_{jv}$ chỉ đo đóng góp trực tiếp tại trạng thái đang xét. Việc loại bỏ thành phần $j$ có thể làm thay đổi cả các thành phần phía sau \cite{hydra}.
+
+\textbf{Tách hình dạng đóng góp khỏi mức trung bình.} Đặt $\bar u=R^{-1}\sum_j u_j$ và xây dựng đặc trưng $\phi_v\in\R^R$ có tọa độ
+\begin{equation}
+ [\phi_v]_j=\frac{w_v^\top(u_j-\bar u)}
+ {\sqrt{\bigl(\sum_i\|u_i-\bar u\|_2^2+\epsilon\bigr)
+ \bigl(N^{-1}\sum_{t\in\V}\|w_t\|_2^2\bigr)}} .
+\end{equation}
+Tử số cho biết thành phần $j$ ủng hộ $v$ nhiều hay ít hơn mức trung bình của chính token đó. Mẫu số dùng chung cho mọi token tại $x$, với $\epsilon>0$ nhỏ. Các tọa độ cộng lại bằng không. Khoảng cách $\|\phi_v-\phi_u\|_2$ đo độ khác biệt giữa hai mẫu đóng góp đã được căn giữa.
+
+\newpage
+\topic{Xây dựng phân phối trong không gian DLA}
+\textbf{Chọn trọng số phía học sinh.}
+Để tách vai trò của hình học khỏi cách phối hợp dự đoán, ta ký hiệu $r$ là phân phối đối chiếu. Trong dạng cơ sở, $r=q$. Trong dạng kết hợp AMiD \cite{amid}, ta dùng trung bình lũy thừa đã chuẩn hóa với $\alpha<1$,
+\begin{equation}
+ \nu=\frac{1-\alpha}{2},\qquad
+ m_v=\bigl[\lambda p_v^\nu+(1-\lambda)q_v^\nu\bigr]^{1/\nu},
+ \qquad r_v=\frac{m_v}{\sum_{u\in\V}m_u}.
+\end{equation}
+$\lambda\in[0,1]$ xác định trọng số giáo viên trước khi lấy căn bậc $\nu$. Với $\alpha=-5$ và $\lambda=0{,}5$, $m_v$ là căn bậc ba của trung bình hai lập phương. Phép chuẩn hóa cuối bảo đảm $\sum_v r_v=1$. Khi $\lambda=0$, ta thu lại $q$. Khi $\lambda=1$, $r=p$ với mọi học sinh và tín hiệu chưng cất biến mất.
+
+\textbf{Vì sao cần làm trơn?}
+Nếu mỗi token chỉ được thay bằng một điểm, hai độ đo thu được là $\mu_p=\sum_v p_v\delta_{\phi_v}$ và $\mu_r=\sum_v r_v\delta_{\phi_v}$, trong đó $\delta_{\phi_v}$ đặt toàn bộ khối lượng tại $\phi_v$. Khi các tâm đôi một khác nhau, quan sát điểm xác định duy nhất token. Do đó $\KL(\mu_p\|\mu_r)=\KL(p\|r)$ dù hai điểm cách nhau rất gần. Để khoảng cách có ảnh hưởng, ta cho phép các token lân cận cùng giải thích một quan sát.
+
+\begin{equation}
+ Z\mid V=v,x\sim\mathcal N(\phi_v,\sigma_x^2 I_R),\qquad
+ K_x(z\mid v)=\frac{\exp[-\|z-\phi_v\|_2^2/(2\sigma_x^2)]}
+ {(2\pi\sigma_x^2)^{R/2}} .
+\end{equation}
+$V$ là token ngẫu nhiên, $Z$ là quan sát liên tục và $z\in\R^R$ là một giá trị có thể quan sát. $I_R$ là ma trận đơn vị. Tâm $\phi_v$ cố định khi biết $x,v$, còn $\sigma_x>0$ là độ lệch chuẩn trên mỗi trục. Với hai tâm cách nhau $\Delta$, tỉ số $K_x(\phi_v\mid u)/K_x(\phi_v\mid v)$ bằng $\exp[-\Delta^2/(2\sigma_x^2)]$. Đây là cách khoảng cách đi vào phép so sánh.
+
+\textbf{Băng thông thích ứng.}
+Gọi $S_x$ là tập tám token có xác suất giáo viên cao nhất (hoặc toàn bộ nếu $N<8$). Lấy đa tập $\mathcal D_x$ gồm các khoảng cách dương của từng cặp không thứ tự trong $S_x$. Ta chọn
+\begin{equation}
+ \sigma_x=\kappa\,\operatorname{med}_{-}(\mathcal D_x),\qquad \kappa=0{,}5 .
+\end{equation}
+$\operatorname{med}_{-}$ lấy phần tử giữa thấp hơn nếu số phần tử chẵn. Khi tập rỗng, dùng băng thông dương tham chiếu hiệu chỉnh trên nhiều ngữ cảnh. Với một cặp cách nhau đúng trung vị, tỉ số mật độ trên bằng $e^{-2}\approx0{,}135$. Tính thích ứng nằm ở khoảng cách điển hình của từng ngữ cảnh. Hệ số $\kappa$ vẫn điều khiển mức làm trơn tương đối.
+
+\newpage
+\topic{Một mục tiêu chưng cất trên hai mật độ}
+Áp dụng quy tắc xác suất toàn phần cho cùng kênh quan sát $K_x$, ta có
+\begin{equation}
+ P_x(z)=\sum_{v\in\V}p_vK_x(z\mid v),\qquad
+ Q_x(z)=\sum_{v\in\V}r_vK_x(z\mid v).
+\end{equation}
+Mỗi tổng là một mật độ có tích phân bằng một vì các trọng số cộng lại bằng một và từng nhân Gaussian đều được chuẩn hóa. Cả hai tổng bao phủ toàn bộ từ vựng. Tám token ở bước trước chỉ quyết định băng thông. Giáo viên cung cấp chung các tâm, nên học sinh có thể có số tầng và chiều ẩn khác giáo viên.
+
+Ta gọi mục tiêu này là chưng cất bằng hỗn hợp Gaussian (\emph{Gaussian Mixture Distillation}, GMD). Tại một ngữ cảnh, định nghĩa
+\begin{equation}\label{eq:gmd}
+ \boxed{\G(x;\theta)=\KL(P_x\|Q_x)
+ =\int_{\R^R}P_x(z)\log\frac{P_x(z)}{Q_x(z)}\,\mathrm dz.}
+\end{equation}
+Logarit tự nhiên cho kết quả theo đơn vị nat. Tại vùng mà giáo viên đặt nhiều xác suất, học sinh có thể tăng mật độ bằng cách tăng trọng số của những token có tâm gần vùng đó. Khác với việc so khớp hai kỳ vọng $\sum_v p_v\phi_v$ và $\sum_v r_v\phi_v$, mục tiêu này còn phân biệt được những hỗn hợp cùng trung bình nhưng khác độ phân tán hoặc số đỉnh.
+
+\textbf{Thông tin bị mất khi làm trơn.}
+Theo quy tắc Bayes, hai phân phối hậu nghiệm của token sau khi quan sát $z$ là
+\begin{equation}
+ \pi_p(v\mid z)=\frac{p_vK_x(z\mid v)}{P_x(z)},\qquad
+ \pi_r(v\mid z)=\frac{r_vK_x(z\mid v)}{Q_x(z)}.
+\end{equation}
+Xét hai phân phối đồng thời $J_p(v,z)=p_vK_x(z\mid v)$ và $J_r(v,z)=r_vK_x(z\mid v)$. Trong tỉ số $J_p/J_r$, nhân chung triệt tiêu nên KL đồng thời bằng $\KL(p\|r)$. Mặt khác, viết $J_p=P_x\pi_p$ và $J_r=Q_x\pi_r$, rồi tách logarit của tích thành tổng, ta được
+\begin{equation}\label{eq:chain}
+ \G(x;\theta)=\KL(p\|r)-
+ \E_{Z\sim P_x}\!\left[\KL\bigl(\pi_p(\cdot\mid Z)\|\pi_r(\cdot\mid Z)\bigr)\right].
+\end{equation}
+Số hạng trừ đo phần bất đồng về danh tính token còn lại sau khi biết $Z$. Hai cách viết \eqref{eq:gmd} và \eqref{eq:chain} mô tả cùng một mục tiêu. Tính không âm của KL cho $0\leq\G\leq\KL(p\|r)$. Khi dùng AMiD, cận trên này được tính với phân phối trợ giúp.
+
+\textbf{Trở lại ví dụ ban đầu.}
+Với $r=q$, giả sử $\phi_A=\phi_B$ và $\phi_C$ khác hai tâm này. Học sinh thứ nhất có đúng khối lượng $0{,}9$ tại tâm chung và $0{,}1$ tại tâm còn lại, nên GMD bằng $0$. Học sinh thứ hai có hai khối lượng $0{,}7$ và $0{,}3$, nên GMD dương. Ví dụ cũng chỉ ra rủi ro nếu nhiệm vụ đòi hỏi phân biệt chính xác $A$ với $B$.
+
+\newpage
+\topic{Ước lượng và tín hiệu học}
+KL giữa hai hỗn hợp Gaussian tổng quát thường không có biểu thức đóng đơn giản. Ta xấp xỉ kỳ vọng theo $P_x$ bằng $M$ quan sát độc lập. Với mỗi $m=1,\ldots,M$, lấy
+\begin{equation}
+ V_m\sim p,\qquad \xi_m\sim\mathcal N(0,I_R),\qquad
+ Z_m=\phi_{V_m}+\sigma_x\xi_m .
+\end{equation}
+Nhiễu $\xi_m$ độc lập với $V_m$. Bước thứ nhất chọn tâm theo xác suất giáo viên, bước thứ hai tạo một điểm quanh tâm. Lấy trung bình theo mọi khả năng chọn tâm cho đúng mật độ $P_x$. Từ \eqref{eq:gmd} và \eqref{eq:chain}, ta có hai ước lượng Monte Carlo,
+\begin{align}
+ \widehat{\mathcal L}_{\text{trực tiếp}}
+ &=\frac1M\sum_{m=1}^M\log\frac{P_x(Z_m)}{Q_x(Z_m)},\\
+ \widehat{\mathcal L}_{\text{chuỗi}}
+ &=\KL(p\|r)-\frac1M\sum_{m=1}^M
+ \KL\bigl(\pi_p(\cdot\mid Z_m)\|\pi_r(\cdot\mid Z_m)\bigr).
+\end{align}
+Cả hai đều không chệch với các xác suất dương. Dạng thứ hai giữ nguyên KL rời rạc trên toàn bộ từ vựng và chỉ lấy mẫu phần hiệu chỉnh. Khi các tâm tách biệt so với băng thông, hai hậu nghiệm thường cùng tập trung vào token đã sinh ra điểm quan sát. Khi đó phần hiệu chỉnh thường nhỏ, trong khi ước lượng trực tiếp vẫn dao động theo token được chọn. Đây là lý do ưu tiên dạng chuỗi với $M=16$ trong nghiên cứu đề xuất. Thứ tự phương sai có thể đảo khi các nhân chồng lấn mạnh. Ước lượng hữu hạn có thể âm dù mục tiêu chính xác luôn không âm.
+
+\textbf{Học sinh nhận tín hiệu gì?}
+Xét trước trường hợp $r=q$ và đặt $s_v=b_v/T$. Dùng đạo hàm softmax $\partial q_u/\partial s_v=q_u(\mathbf 1_{u=v}-q_v)$ vào tổng xác định $Q_x$, ta có
+\begin{equation}
+ \frac{\partial\log Q_x(z)}{\partial s_v}=\pi_q(v\mid z)-q_v,\qquad
+ \frac{\partial\G}{\partial s_v}=q_v-\E_{P_x}[\pi_q(v\mid Z)] .
+\end{equation}
+$\mathbf 1_{u=v}$ bằng một khi hai chỉ số trùng nhau và bằng không trong các trường hợp khác. $\pi_q$ là hậu nghiệm với trọng số $q$. Nếu token $v$ giải thích các điểm do giáo viên sinh ra tốt hơn mức xác suất hiện tại của nó, đạo hàm âm và bước giảm gradient có xu hướng tăng logit đó.
+
+Với AMiD, đặt $g_v=r_v-\E_{P_x}[\pi_r(v\mid Z)]$. Đây là đạo hàm theo $\log m_v$ vì $r$ là softmax của $\log m$. Áp dụng quy tắc dây chuyền qua trung bình lũy thừa cho
+\begin{equation}
+ \omega_v=\frac{(1-\lambda)q_v^\nu}{\lambda p_v^\nu+(1-\lambda)q_v^\nu},
+ \qquad \frac{\partial\G}{\partial b_v}
+ =\frac{\omega_v g_v-q_v\sum_u\omega_u g_u}{T}.
+\end{equation}
+$\omega_v$ đo độ nhạy của $\log m_v$ theo $\log q_v$. Số hạng chứa tổng phản ánh sự phụ thuộc giữa các xác suất qua chuẩn hóa softmax. Khi $\lambda=0$, mọi $\omega_v=1$ và $\sum_v g_v=0$, khôi phục trường hợp cơ sở sau khi chia cho $T$.
+
+\newpage
+\topic{Thiết kế nghiên cứu và tiêu chí đánh giá}
+\textbf{Mục tiêu trên dữ liệu.}
+Gọi $\mathcal C$ là đa tập các tiền tố tại những vị trí cần dự đoán trong câu trả lời và $\mathcal B$ là tập các cặp tiền tố--token kế tiếp $(x,y)$ từ văn bản bổ trợ. Mục tiêu tổng thể là
+\begin{equation}
+ \mathcal J(\theta)=\frac{1}{|\mathcal C|}\sum_{x\in\mathcal C}\G(x;\theta)
+ +\eta\,\E_{(x,y)\sim\mathcal B}[-\log q_\theta^{(1)}(y\mid x)] .
+\end{equation}
+$q_\theta^{(1)}$ là phân phối học sinh ở nhiệt độ một. Thành phần thứ hai duy trì khả năng mô hình hóa văn bản tổng quát. Cấu hình chính dùng AMiD, $T=2$ và $\eta=1$. Dạng thuần chưng cất đặt $\eta=0$. Chỉ số $(1)$ ở đây biểu thị nhiệt độ.
+
+\textbf{Đối chứng.}
+Nghiên cứu dự kiến sử dụng giáo viên GPT-2 cỡ 1,5 tỉ tham số và học sinh cỡ 0,1 tỉ tham số. Giữ cố định dữ liệu, nhiệt độ, ngân sách huấn luyện và quy tắc sinh khi so sánh từng cặp. Thay đổi riêng từng yếu tố để tránh quy tác dụng của AMiD hoặc dữ liệu bổ trợ cho hình học DLA.
+
+\begin{center}\small
+\begin{tabular}{@{}p{.23\linewidth}p{.71\linewidth}@{}}
+\toprule
+\textbf{Yếu tố} & \textbf{Phép so sánh và mục đích}\\
+\midrule
+Tiêu chuẩn & So sánh KL rời rạc, KL kèm sai số kỳ vọng DLA và GMD để kiểm tra giá trị của việc so khớp mật độ.\\[4pt]
+Quan hệ token & Hoán vị các tâm giữa các token, dùng chung hoán vị cho hai phía và giữ $\sigma_x$ gốc. Đối chứng này giữ tập tâm nhưng phá liên kết giữa token và đặc trưng.\\[4pt]
+Băng thông & So sánh băng thông cố định với băng thông thích ứng tại cùng hệ số. Khảo sát thêm $\kappa\in\{0{,}25;0{,}5;1\}$.\\[4pt]
+Ước lượng & So sánh hai ước lượng tại $M=8,16$ trên cùng ngữ cảnh và các mẫu ghép cặp. Đo phương sai của giá trị và gradient.\\[4pt]
+Phân phối trợ giúp & Kết hợp chéo $r\in\{q,r_{\rm AMiD}\}$ với $\eta\in\{0,1\}$ cho cả KL rời rạc và GMD.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Đánh giá.}
+Báo cáo ROUGE-L trên Dolly, Self-Instruct, Vicuna, Super-NaturalInstructions và Unnatural Instructions, cùng trung bình không trọng số của năm tập. Dùng nhiều hạt giống ngẫu nhiên, báo cáo độ lệch chuẩn giữa các lần chạy và khoảng tin cậy ghép cặp cho chênh lệch điểm. Phân tích riêng câu trả lời chứa số và tên riêng vì ROUGE-L có thể ít nhạy với một token sai trong câu dài.
+
+\textbf{Tiêu chí diễn giải.}
+Nếu GMD vượt KL nhưng không vượt đối chứng hoán vị, kết quả chưa đủ để quy lợi ích cho quan hệ DLA giữa các token. Nếu điểm trung bình tăng trong khi độ chính xác ở câu hỏi định lượng giảm, cần báo cáo sự đánh đổi đó trước khi kết luận về khả năng áp dụng.
+
+\newpage
+\topic{Tính chất lý thuyết và giới hạn}
+\textbf{Mệnh đề 1.} Giữ cố định ngữ cảnh, các tâm và trọng số. Khi băng thông tăng, GMD không tăng.
+
+\textit{Chứng minh.}
+Với $0<\sigma_1<\sigma_2$, thêm nhiễu độc lập có phân phối $\mathcal N(0,(\sigma_2^2-\sigma_1^2)I_R)$ vào quan sát ở mức $\sigma_1$. Do phương sai của hai nhiễu Gaussian độc lập cộng lại, ta thu được quan sát ở mức $\sigma_2$. Cả hai phía đi qua cùng một kênh nhiễu. Áp dụng bất đẳng thức xử lý dữ liệu cho KL \cite{cover} cho kết quả
+\[
+ \KL(P_{\sigma_2}\|Q_{\sigma_2})
+ \leq \KL(P_{\sigma_1}\|Q_{\sigma_1}) .
+\]
+Chỉ số dưới ở đây biểu thị băng thông tại cùng một $x$. Vì vậy, giá trị GMD thấp hơn khi tăng $\kappa$ chưa chứng minh học sinh tốt hơn.
+
+\textbf{Mệnh đề 2.} Với từ vựng hữu hạn, trọng số dương và các tâm đôi một khác nhau, GMD tiến tới $\KL(p\|r)$ khi $\sigma\downarrow0$ và tiến tới $0$ khi $\sigma\to\infty$.
+
+\textit{Lập luận.}
+Khi nhiễu tiến tới không, phép gán mỗi quan sát về tâm gần nhất nhận diện đúng token với xác suất tiến tới một. Hai phân phối sau phép gán lần lượt hội tụ về $p,r$. KL sau phép gán là cận dưới của GMD theo bất đẳng thức xử lý dữ liệu. Cận trên $\KL(p\|r)$ từ \eqref{eq:chain} cho giới hạn thứ nhất. Nếu có tâm trùng nhau, lập luận áp dụng cho khối lượng đã gộp theo từng tâm phân biệt.
+
+Ở chiều ngược lại, ghép mỗi cặp tâm $(v,u)$ với trọng số $p_vr_u$. Áp dụng tính lồi đồng thời của KL, sau đó dùng công thức KL giữa hai Gaussian cùng hiệp phương sai, ta có
+\[
+ 0\leq\KL(P_\sigma\|Q_\sigma)
+ \leq\sum_{v,u}p_vr_u\,\frac{\|\phi_v-\phi_u\|_2^2}{2\sigma^2}.
+\]
+Tử số hữu hạn và độc lập với $\sigma$, nên cận trên tiến về không. Hai giới hạn cho thấy vai trò của băng thông trong việc cân bằng giữa bảo toàn danh tính token và cho phép các lựa chọn gần nhau chia sẻ xác suất.
+
+\textbf{Phạm vi đóng góp.}
+Đề xuất dùng cấu trúc nội bộ của giáo viên để quyết định cách so sánh dự đoán đầu ra. Học sinh không cần tái tạo từng tầng của giáo viên. Giá trị của phương pháp phụ thuộc vào mức độ mà khoảng cách DLA phản ánh các sai lệch có thể chấp nhận được trong nhiệm vụ cụ thể. Các tính chất trên mô tả hành vi của hàm mục tiêu và không bảo đảm cải thiện chất lượng sinh.
+
+\begingroup\small
+\begin{thebibliography}{9}
+\bibitem{hydra} T. McGrath và cộng sự (2023). \href{https://arxiv.org/abs/2307.15771}{The Hydra Effect: Emergent Self-repair in Language Model Computations}. arXiv:2307.15771.
+\bibitem{amid} \href{https://arxiv.org/abs/2510.15982}{AMiD: Knowledge Distillation for LLMs with $\alpha$-mixture Assistant Distribution}. arXiv:2510.15982 (2025).
+\bibitem{cover} T. M. Cover và J. A. Thomas (2006). \textit{Elements of Information Theory}, ấn bản thứ hai. Wiley.
+\end{thebibliography}
+\endgroup
+\end{document}
