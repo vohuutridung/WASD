@@ -1,8 +1,10 @@
 """Gaussian-smoothed teacher DLA geometry, with exact full-vocabulary mixtures.
 
-The only approximation is Monte Carlo integration over teacher mixture samples.
-The chain-rule estimator is KL(p||r) - E_P KL(p(v|z)||r(v|z)); its first-order
-gradient is evaluated directly and saved, with no teacher or kernel graph.
+The only approximation is Monte Carlo integration over mixture samples, drawn
+from the teacher mixture P (forward) or the comparison mixture Q (reverse).
+The chain-rule estimator is KL(p||r) - E_P KL(p(v|z)||r(v|z)), or the same with
+p and r exchanged; its first-order gradient is evaluated directly and saved,
+with no teacher or kernel graph.
 """
 import math
 from contextlib import contextmanager
@@ -170,19 +172,31 @@ def _log_kernel(phi, anchors, noise, indices, start, sigma):
     return kernel
 
 
-def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0):
+def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0, reverse=False):
     """Compute per-context estimates and exact per-sample logit derivatives.
 
-    The objective is (1-interp) * KL(p||r) + interp * GMD, which by the KL
-    chain rule equals KL(p||r) - interp * E_z KL(p(v|z)||r(v|z)). The discrete
-    KL is exact, so only the interp-weighted part carries sampling noise.
-    Contexts with infinite discrete KL use pure GMD, whatever interp is.
+    Forward: (1-interp) * KL(p||r) + interp * KL(P||Q), with samples z ~ P.
+    Reverse: (1-interp) * KL(r||p) + interp * KL(Q||P), with samples z ~ Q.
+    By the KL chain rule either equals its discrete KL minus interp times the
+    expected posterior KL. The discrete KL is exact, so only the
+    interp-weighted part carries sampling noise. Contexts with infinite
+    discrete KL use pure GMD, whatever interp is.
+
+    Q depends on the student, so the reverse gradient is not the derivative of
+    the fixed-sample value. Differentiating the integral over z gives, w.r.t.
+    comparison logits, E_Q[(rho_r - r) log(Q/P)]. Subtracting the same identity
+    for the discrete KL (whose expectation is known exactly) leaves the chain
+    form r (log(r/p) - KL(r||p)) - E_Q[rho_r log(rho_r/rho_p) - r KL(rho_r||rho_p)].
 
     kernel_blocks is a callable yielding (start, kernel); it is replayed for
     posterior moments after the global mixture log normalizers are known.
+    Returns the loss [C], logit gradient [C,V] and per-context statistics [8,C].
     """
     p, r = log_p.exp(), log_r.exp()
-    fkl = torch.where(p > 0, p * (log_p - log_r), 0.0).sum(-1)
+    # source || other is the direction of the divergence; samples are from source.
+    log_source, log_other, source = (log_r, log_p, r) if reverse else (log_p, log_r, p)
+    log_ratio = torch.where(source > 0, log_source - log_other, 0.0)
+    discrete = torch.where(source > 0, source * log_ratio, 0.0).sum(-1)
     log_P = log_Q = None
     for start, kernel in kernel_blocks():
         end = start + kernel.shape[-1]
@@ -190,11 +204,11 @@ def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0):
         lr = torch.logsumexp(log_r[:, None, start:end] + kernel, -1)
         log_P = lp if log_P is None else torch.logaddexp(log_P, lp)
         log_Q = lr if log_Q is None else torch.logaddexp(log_Q, lr)
-    direct = log_P - log_Q
+    direct = log_Q - log_P if reverse else log_P - log_Q
     correction = torch.zeros_like(direct)
     # With disjoint discrete support the chain-rule subtraction is inf-inf.
     # The continuous mixture KL remains finite; use its direct estimator.
-    chain_valid = torch.isfinite(fkl) & ~(torch.isfinite(log_p) & torch.isneginf(log_r)).any(-1)
+    chain_valid = torch.isfinite(discrete) & ~(torch.isfinite(log_source) & torch.isneginf(log_other)).any(-1)
     use_chain = chain_valid if estimator == "chain" else torch.zeros_like(chain_valid)
     grad = torch.empty_like(r)
     for start, kernel in kernel_blocks():
@@ -202,36 +216,60 @@ def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0):
         log_post_p = log_p[:, None, start:end] + kernel - log_P.unsqueeze(-1)
         log_post_r = log_r[:, None, start:end] + kernel - log_Q.unsqueeze(-1)
         post_p, post_r = log_post_p.exp(), log_post_r.exp()
-        # If a token has zero teacher mass it contributes zero posterior KL.
-        correction += torch.where(post_p > 0, post_p * (log_post_p - log_post_r), 0.0).sum(-1)
-        fkl_grad = r[:, start:end] - p[:, start:end]
-        chain_grad = fkl_grad + interp * (post_p - post_r).mean(1)
-        direct_grad = r[:, start:end] - post_r.mean(1)
+        r_block = r[:, start:end]
+        if reverse:
+            # If a token has zero student mass it contributes zero posterior KL.
+            pointwise = torch.where(post_r > 0, post_r * (log_post_r - log_post_p), 0.0)
+            correction += pointwise.sum(-1)
+            discrete_grad = r_block * (log_ratio[:, start:end] - discrete[:, None])
+            # The term r * mean(correction) needs all blocks; it is added below.
+            chain_grad = discrete_grad - interp * pointwise.mean(1)
+            direct_grad = (post_r * direct.unsqueeze(-1)).mean(1) - r_block * direct.mean(1, keepdim=True)
+        else:
+            # If a token has zero teacher mass it contributes zero posterior KL.
+            correction += torch.where(post_p > 0, post_p * (log_post_p - log_post_r), 0.0).sum(-1)
+            discrete_grad = r_block - p[:, start:end]
+            chain_grad = discrete_grad + interp * (post_p - post_r).mean(1)
+            direct_grad = r_block - post_r.mean(1)
         if interp != 1.0:
-            direct_grad = torch.where(chain_valid[:, None], (1.0 - interp) * fkl_grad + interp * direct_grad, direct_grad)
+            direct_grad = torch.where(chain_valid[:, None], (1.0 - interp) * discrete_grad + interp * direct_grad, direct_grad)
         grad[:, start:end] = torch.where(use_chain[:, None], chain_grad, direct_grad)
-    chain = fkl[:, None] - interp * correction
+    if reverse:
+        grad = torch.where(use_chain[:, None], grad + interp * r * correction.mean(1, keepdim=True), grad)
+    chain = discrete[:, None] - interp * correction
     selected_direct = direct
     if interp != 1.0:
-        selected_direct = torch.where(chain_valid[:, None], (1.0 - interp) * fkl[:, None] + interp * direct, direct)
+        selected_direct = torch.where(chain_valid[:, None], (1.0 - interp) * discrete[:, None] + interp * direct, direct)
     samples = torch.where(use_chain[:, None], chain, selected_direct)
     loss = samples.mean(-1)
     m = samples.shape[-1]
     var = samples.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
     direct_var = direct.var(-1, unbiased=True) / m if m > 1 else torch.zeros_like(loss)
-    # [sum objective (GMD at interp=1), sum direct MC, sum discrete FKL, sum posterior KL, sum variance
+    # [objective (GMD at interp=1), direct MC, discrete KL, posterior KL, variance
     #  of selected estimator mean, direct variance, negative estimates, fallbacks]
-    stats = torch.stack((loss.sum(), direct.mean(-1).sum(), fkl.sum(),
-                         correction.mean(-1).sum(), var.sum(), direct_var.sum(),
-                         (loss < 0).sum().to(loss.dtype), (~chain_valid).sum().to(loss.dtype)))
+    stats = torch.stack((loss, direct.mean(-1), discrete, correction.mean(-1), var, direct_var,
+                         (loss < 0).to(loss.dtype), (~chain_valid).to(loss.dtype)))
     return loss, grad, stats
+
+
+def _mix_directions(estimates):
+    """Weighted sum of [(weight, loss, grad, stats)] with independent samples."""
+    if len(estimates) == 1:
+        return estimates[0][2], estimates[0][3]
+    grad = sum(w * g for w, _, g, _ in estimates)
+    loss = sum(w * l for w, l, _, _ in estimates)
+    stats = sum(w * x for w, _, _, x in estimates)
+    stats[4:6] = sum(w * w * x[4:6] for w, _, _, x in estimates)
+    stats[6] = (loss < 0).to(loss.dtype)
+    stats[7] = torch.stack([x[7] for *_, x in estimates]).amax(0)
+    return grad, stats
 
 
 class _GMDLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, teacher_logits, mask, features, sigma, num_samples,
                 context_chunk, vocab_chunk, eps, temperature, alpha, lam, estimator,
-                generator, fixed_samples, adaptive_scale, interp):
+                generator, fixed_samples, adaptive_scale, interp, reverse_weight):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n, vocab = positions.numel(), logits.shape[-1]
@@ -263,41 +301,46 @@ class _GMDLoss(torch.autograd.Function):
                 else:
                     chunk_sigma = sigma
                 bandwidths[start:end] = chunk_sigma
-                if fixed_samples is None:
-                    indices = torch.multinomial(log_p.exp(), num_samples, replacement=True, generator=generator)
-                    noise = torch.randn(end - start, num_samples, a.shape[1], device=logits.device,
-                                        dtype=dtype, generator=generator)
-                else:
-                    indices = fixed_samples[0][start:end]
-                    noise = fixed_samples[1][start:end].to(dtype)
-                if vocab_chunk >= vocab:
-                    # Fast full vocabulary path: project once and retain only [C,M,V].
-                    phi = _project(a, weight)
-                    anchors = phi.gather(1, indices.unsqueeze(-1).expand(-1, -1, phi.shape[-1]))
-                    kernel = _log_kernel(phi, anchors, noise, indices, 0, chunk_sigma)
-                    del phi, anchors
-                    def blocks():
-                        yield 0, kernel
-                else:
-                    # Two passes, without retaining [C,V,R] or [C,M,V].
-                    anchors = _selected_projection(a, weight, indices)
-                    def blocks():
-                        for vstart in range(0, vocab, vocab_chunk):
-                            phi = _project(a, weight[vstart:vstart + vocab_chunk])
-                            yield vstart, _log_kernel(phi, anchors, noise, indices, vstart, chunk_sigma)
-                _, grad, moments = _estimate(log_p, log_r, blocks, estimator, interp)
+                # The full vocabulary path projects once, shared by both directions.
+                phi = _project(a, weight) if vocab_chunk >= vocab else None
+                estimates = []
+                for reverse, direction_weight in ((False, 1.0 - reverse_weight), (True, reverse_weight)):
+                    if not direction_weight:
+                        continue
+                    if fixed_samples is None:
+                        source = log_r if reverse else log_p
+                        indices = torch.multinomial(source.exp(), num_samples, replacement=True, generator=generator)
+                        noise = torch.randn(end - start, num_samples, a.shape[1], device=logits.device,
+                                            dtype=dtype, generator=generator)
+                    else:
+                        indices = fixed_samples[0][start:end]
+                        noise = fixed_samples[1][start:end].to(dtype)
+                    if phi is not None:
+                        # Fast path: retain only [C,M,V] once phi is released.
+                        anchors = phi.gather(1, indices.unsqueeze(-1).expand(-1, -1, phi.shape[-1]))
+                        kernel = _log_kernel(phi, anchors, noise, indices, 0, chunk_sigma)
+                        if reverse or not reverse_weight:
+                            phi = None
+                        def blocks():
+                            yield 0, kernel
+                    else:
+                        # Two passes, without retaining [C,V,R] or [C,M,V].
+                        anchors = _selected_projection(a, weight, indices)
+                        def blocks():
+                            for vstart in range(0, vocab, vocab_chunk):
+                                block = _project(a, weight[vstart:vstart + vocab_chunk])
+                                yield vstart, _log_kernel(block, anchors, noise, indices, vstart, chunk_sigma)
+                    estimates.append((direction_weight, *_estimate(log_p, log_r, blocks, estimator, interp, reverse)))
+                    kernel = None
+                    del blocks, anchors, indices, noise
+                grad, moments = _mix_directions(estimates)
                 if lam:
                     grad = _assistant_pullback(grad, log_q.exp(), q_share)
                 grad = grad / temperature
-                stats[1:9] += moments
+                stats[1:9] += moments.sum(-1)
                 stats[9] += grad.square().sum()
                 gradient[start:end] = grad / max(n, 1)
-                del blocks
-                if vocab_chunk >= vocab:
-                    del kernel
-                else:
-                    del anchors
-                del a, log_p, log_q, log_r, grad, moments, indices, noise, q_share
+                del a, log_p, log_q, log_r, grad, moments, estimates, q_share
         loss = stats[1] / max(n, 1)
         ctx.save_for_backward(positions, gradient)
         ctx.mark_non_differentiable(stats, bandwidths, bandwidth_fallbacks)
@@ -312,20 +355,24 @@ class _GMDLoss(torch.autograd.Function):
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(positions.numel(), start + ctx.chunk_size)
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return (result,) + (None,) * 16
+        return (result,) + (None,) * 17
 
 
 def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
             context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
             amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
             return_stats=False, fixed_samples=None, adaptive_scale=None,
-            return_bandwidth_stats=False, interp=1.0):
-    """Mean GMD with full vocabulary and teacher-only Monte Carlo samples.
+            return_bandwidth_stats=False, interp=1.0, reverse_weight=0.0):
+    """Mean GMD with full vocabulary Monte Carlo samples from the fixed teacher geometry.
 
     interp in [0, 1] selects (1-interp) * KL(p||r) + interp * GMD: 1 is GMD
     (default), 0 is the discrete KL on the same (AMiD or student) target.
+    reverse_weight in [0, 1] selects the direction of both terms: 0 is
+    KL(p||r) and KL(P||Q) (default), 1 is KL(r||p) and KL(Q||P), and values in
+    between take the weighted sum, with separate samples for each direction.
 
-    fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons.
+    fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons
+    (used for every selected direction).
     adaptive_scale enables per-context bandwidth; sigma is then the fallback.
     return_bandwidth_stats returns (loss, stats, per-context sigmas, fallback count).
     The custom backward supports the exact first-order gradient, not higher orders.
@@ -344,6 +391,8 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         raise ValueError("GMD requires finite AMiD alpha and lambda in [0, 1]")
     if not math.isfinite(interp) or not 0 <= interp <= 1:
         raise ValueError("gmd_interp must be finite and in [0, 1]")
+    if not math.isfinite(reverse_weight) or not 0 <= reverse_weight <= 1:
+        raise ValueError("gmd_reverse_weight must be finite and in [0, 1]")
     if estimator not in {"chain", "direct"}:
         raise ValueError("GMD estimator must be chain or direct")
     n = int(labels.ne(-100).sum())
@@ -361,6 +410,7 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
         context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
         amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale, interp,
+        reverse_weight,
     )
     if return_bandwidth_stats:
         return loss, stats, bandwidths, bandwidth_fallbacks

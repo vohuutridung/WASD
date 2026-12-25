@@ -294,6 +294,7 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
                 estimator=args.gmd_estimator, generator=gmd_state.rng(logits.device), return_stats=True,
                 adaptive_scale=gmd_state.sigma_scale if gmd_state.bandwidth == "adaptive" else None,
                 return_bandwidth_stats=True, interp=args.gmd_interp,
+                reverse_weight=args.gmd_reverse_weight,
             )
             if loss_details is not None:
                 loss_details.update(gmd_stats=stats, gmd_sigma=sigma,
@@ -425,7 +426,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             raise ValueError("Invalid GMD sampling/chunk configuration")
         if not math.isfinite(args.gmd_interp) or not 0.0 <= args.gmd_interp <= 1.0:
             raise ValueError("--gmd-interp must be finite and in [0, 1]")
-        print_rank(f"GMD estimator={args.gmd_estimator}, interp={args.gmd_interp}, samples={args.gmd_num_samples}, "
+        if not math.isfinite(args.gmd_reverse_weight) or not 0.0 <= args.gmd_reverse_weight <= 1.0:
+            raise ValueError("--gmd-reverse-weight must be finite and in [0, 1]")
+        print_rank(f"GMD estimator={args.gmd_estimator}, interp={args.gmd_interp}, reverse_weight={args.gmd_reverse_weight}, samples={args.gmd_num_samples}, "
                    f"bandwidth={gmd_state.bandwidth}, sigma={args.gmd_sigma if args.gmd_sigma is not None else 'auto'}, "
                    f"sigma_scale={args.gmd_sigma_scale}, "
                    f"context_chunk={args.gmd_context_chunk_size}, vocab_chunk={args.gmd_vocab_chunk_size}")
@@ -473,6 +476,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             metrics.update(
                 gmd_estimator=args.gmd_estimator,
                 gmd_interp=args.gmd_interp,
+                gmd_reverse_weight=args.gmd_reverse_weight,
                 gmd_num_samples=args.gmd_num_samples,
                 gmd_bandwidth=gmd_state.bandwidth,
                 gmd_sigma=metrics["gmd_sigma_mean"] if gmd_state.bandwidth == "adaptive" else (

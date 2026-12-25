@@ -208,12 +208,37 @@ but still pays the kernel cost for diagnostics.
 `gmd_loss` in the logs is `L_s`; `gmd_discrete_fkl` and `gmd_posterior_kl`
 are unweighted, so pure GMD is their difference. `gmd_interp` is recorded too.
 
-`scripts/gpt2/dlakd/train.sh` runs v7: the v6 configuration with `s=0.5`
-(an untuned starting point). To tune, list values; each is a full
-sequential training with its own run directory and HF folder:
+### Reverse direction
+
+`--gmd-reverse-weight eta` trains on
+
+```
+(1-eta) * [forward objective] + eta * [reverse objective]
+reverse = (1-s) * KL(r||p) + s * KL(Q||P) = KL(r||p) - s * E_{z~Q} KL(rho_r(.|z)||rho_p(.|z))
+gradient_wrt_comparison_logits = r * (log(r/p) - KL(r||p))
+                                 - s * E_{z~Q}[rho_r * log(rho_r/rho_p) - r * KL(rho_r||rho_p)]
+```
+
+Reverse samples come from the comparison mixture Q. Because Q depends on the
+student, this is the gradient of the integral over z, not the derivative of the
+fixed-sample loss value; it is unbiased, and zero for every sample at p=r. The
+kernel geometry and bandwidth still come from the teacher only. Values strictly
+between 0 and 1 draw separate samples per direction and evaluate two kernels
+(the vocabulary projection is shared on the full-vocabulary path).
+
+In the logs, `gmd_discrete_fkl` and `gmd_posterior_kl` follow the selected
+direction: at `eta=1` they are `KL(r||p)` and the reverse posterior KL, and in
+between they are the weighted averages. `gmd_reverse_weight` is recorded too.
+
+`scripts/gpt2/dlakd/train.sh` runs v8: the v5 configuration (fixed bandwidth,
+scale 0.25) in the reverse direction, with 16 samples instead of 8 because the
+reverse gradient was noisier in synthetic checks. Each listed value is a full
+sequential training with its own run directory and HF folder. None is tuned:
 
 ```bash
-GMD_INTERPS="0.25 0.5 0.75" bash scripts/gpt2/dlakd/train.sh
+GMD_REVERSE_WEIGHTS="1.0 0.5" bash scripts/gpt2/dlakd/train.sh
+# s=0 is the discrete KL(r||p) control, without DLA geometry
+GMD_REVERSE_WEIGHTS="1.0" GMD_INTERP=0 bash scripts/gpt2/dlakd/train.sh
 ```
 
 ### Default bandwidth, memory and sampling
@@ -223,6 +248,7 @@ GMD_INTERPS="0.25 0.5 0.75" bash scripts/gpt2/dlakd/train.sh
 | `--dla-objective` | `gmd` | `legacy` restores original FKL + MMD |
 | `--gmd-estimator` | `chain` | KL chain-rule or `direct` Monte Carlo |
 | `--gmd-interp` | 1.0 | `s` in `(1-s) * KL(p\|\|r) + s * GMD`, in [0, 1]; 1 is pure GMD, 0 is KL |
+| `--gmd-reverse-weight` | 0.0 | Direction in [0, 1]: 0 is forward `KL(P\|\|Q)`, 1 is reverse `KL(Q\|\|P)`, else a weighted sum |
 | `--gmd-bandwidth` | `fixed` | `adaptive` selects a separate teacher-only bandwidth per supervised context |
 | `--gmd-sigma` | auto | Explicit fixed positive bandwidth (fixed mode only) |
 | `--gmd-sigma-scale` | 0.25 | Multiplier of the global (fixed) or local (adaptive) median distance |
@@ -301,10 +327,10 @@ Default GMD local names include a `gmd` tag instead of a beta tag. Use a
 distinct `SAVE_NAME` or `--save` for separate GMD experiments, and pass
 `--dla-objective legacy --dla-geo-weight BETA` to run the legacy loss.
 The current `train.sh` uploads to
-`gpt2-xl-to-base/v7_20epochs_gmd_amid_adaptive_m16_s05_interp<s>`.
+`gpt2-xl-to-base/v8_20epochs_gmd_amid_fixed_m16_s025_rev<eta>_interp<s>`.
 Evaluation is currently commented out in `run_all.sh`; its separate
 `eval.sh` still points to the legacy v4 folder. If evaluating GMD, pass the
-v7 folder to `scripts/gpt2/eval/run_eval.sh`. The HF_TOKEN placeholder in
+v8 folder to `scripts/gpt2/eval/run_eval.sh`. The HF_TOKEN placeholder in
 `run_all.sh` must be replaced or the authenticated launcher run directly.
 
 GMD uses the existing `dla_metrics.jsonl` and `log.txt` so checkpoint

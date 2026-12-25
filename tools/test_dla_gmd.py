@@ -6,6 +6,7 @@ import sys
 import types
 import unittest
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -135,6 +136,165 @@ class GMDTests(unittest.TestCase):
             logits, self.teacher, self.labels, self.features, sigma=.15, interp=.5,
             num_samples=self.m, fixed_samples=self.samples, student_temp=2., amid_lam=.5, vocab_chunk=3)
         self.assertTrue(torch.autograd.gradcheck(fn, (self.logits,), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_gradient_is_unbiased_against_quadrature_both_directions(self):
+        # Enumerate source tokens and Gauss-Hermite nodes, one per context with
+        # M=1, so the weighted sum is the exact expectation of the estimator.
+        # Compare with autograd through an independent integral of the KL over z.
+        centers = torch.tensor([-.9, -.2, .3, 1.1], dtype=torch.double)
+        log_p = torch.tensor([.5, .1, .3, .1], dtype=torch.double).log()
+        logits = torch.tensor([.2, 1., -.6, .4], dtype=torch.double, requires_grad=True)
+        nodes, node_weights = np.polynomial.hermite_e.hermegauss(80)
+        nodes = torch.tensor(nodes)
+        node_weights = torch.tensor(node_weights / math.sqrt(2*math.pi))
+        for sigma in (.25, .6):
+            z = torch.linspace(-9., 9., 40001, dtype=torch.double)
+            k = -.5*((z[:, None]-centers)/sigma).square() - math.log(sigma*math.sqrt(2*math.pi))
+            for reverse in (False, True):
+                for interp in (0., .5, 1.):
+                    log_r = logits.log_softmax(-1)
+                    lP, lQ = (log_p+k).logsumexp(-1), (log_r+k).logsumexp(-1)
+                    if reverse:
+                        discrete = (log_r.exp()*(log_r-log_p)).sum()
+                        smooth = torch.trapezoid(lQ.exp()*(lQ-lP), z)
+                    else:
+                        discrete = (log_p.exp()*(log_p-log_r)).sum()
+                        smooth = torch.trapezoid(lP.exp()*(lP-lQ), z)
+                    expected = (1-interp)*discrete + interp*smooth
+                    expected_grad, = torch.autograd.grad(expected, logits)
+                    source = (log_r if reverse else log_p).exp().detach()
+                    x = (centers[:, None] + sigma*nodes).reshape(-1)
+                    w = (source[:, None]*node_weights).reshape(-1)
+                    kernel = -.5*((x[:, None, None]-centers)/sigma).square()
+                    for estimator in ("chain", "direct"):
+                        with self.subTest(sigma=sigma, reverse=reverse, interp=interp, estimator=estimator):
+                            loss, grad, _ = gmd._estimate(
+                                log_p.expand(len(x), -1), log_r.detach().expand(len(x), -1),
+                                lambda: iter([(0, kernel)]), estimator, interp, reverse)
+                            torch.testing.assert_close((w*loss).sum(), expected.detach(), atol=1e-6, rtol=1e-6)
+                            torch.testing.assert_close((w[:, None]*grad).sum(0), expected_grad, atol=1e-6, rtol=1e-6)
+
+    def reverse_reference(self, sigma, estimator, temperature, lam, interp):
+        """Dense reverse value, and gradient through an autograd pullback of log r."""
+        log_p = self.teacher.detach()[self.mask].log_softmax(-1)
+        log_q = (self.logits[self.mask] / temperature).log_softmax(-1)
+        log_r = log_q if not lam else (
+            (lam*log_p.exp()**3 + (1-lam)*log_q.exp()**3)**(1/3)).log().log_softmax(-1)
+        b = self.features.normalized_chunk(0, 4, torch.double).detach()
+        b = b - b.mean(1, keepdim=True)
+        w = self.features.unembedding.detach()
+        scale = (b.square().sum((1, 2)) + 1e-8) * w.square().sum() / w.shape[0]
+        phi = (w @ b.transpose(1, 2)) / scale.sqrt()[:, None, None]
+        indices, noise = self.samples
+        z = phi.gather(1, indices[..., None].expand(-1, -1, phi.shape[-1])) + sigma*noise
+        k = -(z[:, :, None, :] - phi[:, None, :, :]).square().sum(-1)/(2*sigma**2)
+        lr, r = log_r.detach(), log_r.detach().exp()
+        jp, jr = log_p[:, None]+k, lr[:, None]+k
+        ratio = jr.logsumexp(-1) - jp.logsumexp(-1)
+        rho = jr.softmax(-1)
+        log_rho_ratio = jr.log_softmax(-1) - jp.log_softmax(-1)
+        post = (rho*log_rho_ratio).sum(-1)
+        rkl = (r*(lr-log_p)).sum(-1)
+        rkl_grad = r*(lr-log_p-rkl[:, None])
+        if estimator == "direct":
+            value, grad = ratio.mean(1), ((rho-r[:, None])*ratio[..., None]).mean(1)
+        else:
+            value = rkl - post.mean(1)
+            grad = rkl_grad - (rho*log_rho_ratio - r[:, None]*post[..., None]).mean(1)
+        value = ((1-interp)*rkl + interp*value).mean()
+        grad = (1-interp)*rkl_grad + interp*grad
+        return value, torch.autograd.grad((grad*log_r).sum()/4, self.logits)[0]
+
+    def test_reverse_dense_value_gradient_masks_and_chunks(self):
+        for estimator in ("chain", "direct"):
+            for interp in (0., .5, 1.):
+                for lam in (0., .5):
+                    expected, expected_grad = self.reverse_reference(.3, estimator, 2., lam, interp)
+                    for c, v in ((1, 0), (3, 2), (20, 20)):
+                        with self.subTest(estimator=estimator, interp=interp, lam=lam, c=c, v=v):
+                            actual, stats = self.loss(sigma=.3, estimator=estimator, student_temp=2., amid_lam=lam,
+                                                      interp=interp, reverse_weight=1., context_chunk=c,
+                                                      vocab_chunk=v, return_stats=True)
+                            grad, = torch.autograd.grad(actual, self.logits)
+                            torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(grad, expected_grad, atol=2e-9, rtol=2e-8)
+                            self.assertTrue((grad[~self.mask] == 0).all())
+                            torch.testing.assert_close(stats[1]/4, actual)
+                            torch.testing.assert_close(stats[9], (grad*4).square().sum())
+        self.assertIsNone(self.teacher.grad)
+
+    def test_direction_weight_endpoints_and_mixture(self):
+        for estimator in ("chain", "direct"):
+            def run(**kwargs):
+                loss, stats = self.loss(sigma=.3, estimator=estimator, student_temp=2., amid_lam=.5,
+                                        return_stats=True, **kwargs)
+                return loss, torch.autograd.grad(loss, self.logits)[0], stats
+            default, forward, reverse = run(), run(reverse_weight=0.), run(reverse_weight=1.)
+            self.assertTrue(torch.equal(default[0], forward[0]) and torch.equal(default[1], forward[1]))
+            self.assertGreater((forward[1]-reverse[1]).abs().max().item(), 1e-4)
+            for vocab_chunk in (0, 3):
+                mixed = run(reverse_weight=.25, vocab_chunk=vocab_chunk)
+                torch.testing.assert_close(mixed[0], .75*forward[0] + .25*reverse[0])
+                torch.testing.assert_close(mixed[1], .75*forward[1] + .25*reverse[1])
+                torch.testing.assert_close(mixed[2][1:5], .75*forward[2][1:5] + .25*reverse[2][1:5])
+                torch.testing.assert_close(mixed[2][5:7], .75**2*forward[2][5:7] + .25**2*reverse[2][5:7])
+
+    def test_reverse_limits_zero_and_sampling_noise(self):
+        lp = self.teacher.detach()[self.mask].log_softmax(-1)
+        lq = self.logits[self.mask].log_softmax(-1)
+        rkl = (lq.exp()*(lq-lp)).sum(-1).mean()
+        rkl_grad, = torch.autograd.grad(rkl, self.logits)
+        # sigma -> 0 and interp = 0 are both the discrete reverse KL.
+        for kwargs in ({"sigma": 1e-5}, {"sigma": .5, "interp": 0.}):
+            # The small-sigma samples must come from the student mixture.
+            loss = gmd.dla_gmd(self.logits, self.teacher, self.labels, self.features, num_samples=8,
+                               reverse_weight=1., generator=torch.Generator().manual_seed(3), **kwargs)
+            torch.testing.assert_close(loss, rkl)
+            torch.testing.assert_close(torch.autograd.grad(loss, self.logits)[0], rkl_grad)
+        # Value and stochastic gradient vanish at p = r, for every sample.
+        self.logits = (self.teacher.detach()*2).requires_grad_()
+        for weight in (.5, 1.):
+            for lam in (0., .5):
+                loss = self.loss(student_temp=2., amid_lam=lam, reverse_weight=weight)
+                torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-13, rtol=0)
+                grad, = torch.autograd.grad(loss, self.logits)
+                torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-13, rtol=0)
+        # The chain form has much less gradient noise at small sigma.
+        p = torch.tensor([.5, .3, .2], dtype=torch.double).expand(512, -1)
+        r = torch.tensor([.2, .3, .5], dtype=torch.double).expand_as(p)
+        centers, gen = torch.tensor([0., 1., 2.], dtype=torch.double), torch.Generator().manual_seed(42)
+        v = torch.multinomial(r, 4, replacement=True, generator=gen)
+        z = centers[v] + .05*torch.randn(v.shape, dtype=torch.double, generator=gen)
+        k = -.5*((z[..., None]-centers)/.05).square()
+        noise = [gmd._estimate(p.log(), r.log(), lambda: iter([(0, k)]), e, 1., True)[1].var(0).sum()
+                 for e in ("chain", "direct")]
+        self.assertLess(noise[0], noise[1]*.01)
+
+    def test_reverse_support_mismatch_adaptive_and_mixed_precision(self):
+        # Student mass where the teacher has none: discrete reverse KL is infinite.
+        teacher = self.teacher.detach().clone()
+        teacher[..., 0] = -torch.inf
+        for estimator in ("chain", "direct"):
+            values = []
+            for interp in (.5, 1.):
+                loss, stats = gmd.dla_gmd(self.logits, teacher, self.labels, self.features, sigma=.3,
+                                          num_samples=self.m, fixed_samples=self.samples, estimator=estimator,
+                                          interp=interp, reverse_weight=1., return_stats=True)
+                self.assertEqual(stats[8].item(), 4)
+                self.assertTrue(torch.isfinite(loss))
+                self.assertTrue(torch.isfinite(torch.autograd.grad(loss, self.logits)[0]).all())
+                values.append(loss)
+            torch.testing.assert_close(values[0], values[1])
+        full = self.loss(adaptive_scale=.5, reverse_weight=.5, student_temp=2., amid_lam=.5)
+        chunked = self.loss(adaptive_scale=.5, reverse_weight=.5, student_temp=2., amid_lam=.5,
+                            context_chunk=3, vocab_chunk=2)
+        torch.testing.assert_close(full, chunked)
+        self.logits = self.logits.detach().to(torch.bfloat16).requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = self.loss(reverse_weight=1., student_temp=2., amid_lam=.5)
+        self.assertEqual(loss.dtype, torch.float32)
+        loss.backward()
+        self.assertTrue(torch.isfinite(self.logits.grad).all())
 
     def test_gradcheck_with_fixed_samples(self):
         fn = lambda logits: gmd.dla_gmd(
@@ -394,7 +554,8 @@ class GMDTests(unittest.TestCase):
     def test_invalid_parameters(self):
         for kwargs in ({"sigma": 0.}, {"num_samples": 0}, {"student_temp": 0.},
                        {"context_chunk": 0}, {"vocab_chunk": -1}, {"estimator": "bad"},
-                       {"amid_lam": 1.1}, {"interp": -.1}, {"interp": 1.1}, {"interp": float("nan")}):
+                       {"amid_lam": 1.1}, {"interp": -.1}, {"interp": 1.1}, {"interp": float("nan")},
+                       {"reverse_weight": -.1}, {"reverse_weight": 1.1}, {"reverse_weight": float("nan")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.loss(**kwargs)
 

@@ -121,9 +121,10 @@ class PipelineTests(unittest.TestCase):
         torch.manual_seed(7)
         config = dict(vocab_size=23, n_positions=16, n_head=2, bos_token_id=0, eos_token_id=1)
         trainer = load_training_functions()
-        for accumulation, bandwidth, interp in ((1, "fixed", 1.), (2, "fixed", .5), (1, "adaptive", 1.),
-                                                (2, "adaptive", .5), (1, "adaptive", 0.)):
-            with self.subTest(accumulation=accumulation, bandwidth=bandwidth, interp=interp), tempfile.TemporaryDirectory() as save:
+        for accumulation, bandwidth, interp, reverse in (
+                (1, "fixed", 1., 0.), (2, "fixed", .5, 0.), (1, "adaptive", 1., 0.), (2, "adaptive", .5, 0.),
+                (1, "adaptive", 0., 0.), (2, "fixed", 1., 1.), (1, "fixed", .5, .5)):
+            with self.subTest(accumulation=accumulation, bandwidth=bandwidth, interp=interp, reverse=reverse), tempfile.TemporaryDirectory() as save:
                 teacher = GPT2LMHeadModel(GPT2Config(n_embd=16, n_layer=2, **config))
                 student = GPT2LMHeadModel(GPT2Config(n_embd=8, n_layer=1, **config))
                 optimizer = torch.optim.SGD(student.parameters(), lr=.001)
@@ -138,7 +139,7 @@ class PipelineTests(unittest.TestCase):
                     gmd_sigma_scale=.5 if bandwidth == "adaptive" else .25,
                     gmd_num_samples=16 if bandwidth == "adaptive" else 4,
                     gmd_context_chunk_size=2, gmd_vocab_chunk_size=0, gmd_estimator="chain",
-                    gmd_interp=interp,
+                    gmd_interp=interp, gmd_reverse_weight=reverse,
                     save=save, gradient_accumulation_steps=accumulation, student_temp=2.,
                     kd_ratio=1., init_threshold=0., replay_ratio="decreasing",
                     student_gen=True, capacity=10, model_type="gpt2", loss_eps=.1,
@@ -173,6 +174,7 @@ class PipelineTests(unittest.TestCase):
                     self.assertTrue(math.isfinite(r["gmd_grad_kd_rms"]))
                     self.assertEqual(r["dla_target"], "amid")
                     self.assertEqual(r["gmd_interp"], interp)
+                    self.assertEqual(r["gmd_reverse_weight"], reverse)
                     self.assertAlmostEqual(r["gmd_loss"], r["gmd_discrete_fkl"] - interp*r["gmd_posterior_kl"], places=5)
                     self.assertAlmostEqual(r["gmd_geometry_ratio"], r["gmd_posterior_kl"]/r["gmd_discrete_fkl"])
                 self.assertTrue((Path(save) / "2" / "config.json").exists())
