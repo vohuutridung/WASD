@@ -72,6 +72,6 @@ for GMD_REVERSE_WEIGHT in ${GMD_REVERSE_WEIGHTS:-1.0}; do
     --gmd-sigma-scale 0.25 \
     --gmd-context-chunk-size 8 \
     --gmd-vocab-chunk-size 0 \
-    --hf-repo-id vohuutridung/DLA-KD \
+    --hf-repo-id sonspeed/DLA-KD \
     --hf-folder "gpt2-xl-to-base/v8_20epochs_gmd_amid_fixed_m16_s025_${TAG}"
 done
