@@ -46,13 +46,24 @@ set -e
 #   --hf-repo-id vohuutridung/DLA-KD \
 #   --hf-folder gpt2-xl-to-base/v7_20epochs_gmd_amid_adaptive_m16_s025
 
-# v8
+# # v8
+# bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
+#   ./ 2012 1 16 0.0001 v8 \
+#   --gradient-accumulation-steps 2 \
+#   --epochs 20 \
+#   --gmd-bandwidth fixed \
+#   --gmd-num-samples 16 \
+#   --gmd-sigma-scale 0.25 \
+#   --hf-repo-id vohuutridung/DLA-KD \
+#   --hf-folder gpt2-xl-to-base/v8_20epochs_gmd_amid_fixed_m16_s025
+
+# v9
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
-  ./ 2012 1 16 0.0001 v8 \
+  ./ 2012 1 16 0.0001 v9 \
   --gradient-accumulation-steps 2 \
   --epochs 20 \
   --gmd-bandwidth fixed \
   --gmd-num-samples 16 \
-  --gmd-sigma-scale 0.25 \
+  --gmd-sigma-scale 0.375 \
   --hf-repo-id vohuutridung/DLA-KD \
-  --hf-folder gpt2-xl-to-base/v8_20epochs_gmd_amid_fixed_m16_s025
+  --hf-folder gpt2-xl-to-base/v9_20epochs_gmd_amid_fixed_m16_s0375
