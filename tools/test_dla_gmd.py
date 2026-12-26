@@ -296,6 +296,61 @@ class GMDTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(torch.isfinite(self.logits.grad).all())
 
+    def test_fine_weight_dense_value_and_gradient(self):
+        for estimator in ("chain", "direct"):
+            for c in (.5, 2.):
+                for lam in (0., .5):
+                    expected = self.reference(self.logits, .3, estimator, 2., lam=lam, interp=-c)
+                    expected_grad, = torch.autograd.grad(expected, self.logits)
+                    for chunk, vocab in ((1, 0), (3, 2)):
+                        with self.subTest(estimator=estimator, c=c, lam=lam, chunk=chunk):
+                            actual, stats = self.loss(sigma=.3, estimator=estimator, student_temp=2., amid_lam=lam,
+                                                      fine_weight=c, context_chunk=chunk, vocab_chunk=vocab,
+                                                      return_stats=True)
+                            grad, = torch.autograd.grad(actual, self.logits)
+                            torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(grad, expected_grad, atol=2e-9, rtol=2e-8)
+                            if estimator == "chain":
+                                # Logged terms: loss = KL + c * posterior KL.
+                                torch.testing.assert_close(stats[1], stats[3] + c*stats[4])
+
+    def test_fine_weight_default_bounds_and_optimum(self):
+        for adaptive in (None, .5):
+            opts = dict(sigma=.3, student_temp=2., amid_lam=.5, adaptive_scale=adaptive)
+            self.assertTrue(torch.equal(self.loss(**opts), self.loss(fine_weight=0., **opts)))
+            kl, gmd_loss = self.loss(interp=0., **opts), self.loss(**opts)
+            for c in (.5, 1., 3.):
+                value = self.loss(fine_weight=c, **opts)
+                # coarse + (1+c) * fine on the same samples
+                torch.testing.assert_close(value, gmd_loss + (1+c)*(kl-gmd_loss))
+                self.assertGreater(value.item(), kl.item())
+        # On average over z the fine term is at most KL, hence L_c <= (1+c) * KL.
+        with torch.no_grad():
+            opts = dict(sigma=.3, num_samples=4096, generator=torch.Generator().manual_seed(5))
+            value = gmd.dla_gmd(self.logits, self.teacher, self.labels, self.features, fine_weight=1., **opts)
+            self.assertLess(value.item(), 2*self.loss(interp=0.).item())
+        self.logits = (self.teacher.detach()*2).requires_grad_()
+        for lam in (0., .5):
+            value = self.loss(sigma=.3, student_temp=2., amid_lam=lam, fine_weight=1.)
+            torch.testing.assert_close(value, torch.zeros_like(value), atol=1e-13, rtol=0)
+            grad, = torch.autograd.grad(value, self.logits)
+            torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-13, rtol=0)
+
+    def test_fine_weight_penalizes_near_tokens_more(self):
+        # Tokens A and B share a signature, C is far. Both students have the same KL.
+        p = torch.tensor([[.8, .1, .1]], dtype=torch.double)
+        centers, gen = torch.tensor([0., .6, 4.], dtype=torch.double), torch.Generator().manual_seed(0)
+        v = torch.multinomial(p, 4096, replacement=True, generator=gen)
+        z = centers[v] + .5*torch.randn(v.shape, dtype=torch.double, generator=gen)
+        k = -.5*((z[..., None]-centers)/.5).square()
+        def value(r, interp):
+            r = torch.tensor([r], dtype=torch.double)
+            return gmd._estimate(p.log(), r.log(), lambda: iter([(0, k)]), "chain", interp)[0].item()
+        near, far = [.6, .3, .1], [.6, .1, .3]
+        self.assertAlmostEqual(value(near, 0.), value(far, 0.))
+        self.assertLess(value(near, 1.), value(far, 1.))       # GMD tolerates the near token
+        self.assertGreater(value(near, -1.), value(far, -1.))  # the fine term does the opposite
+
     def test_gradcheck_with_fixed_samples(self):
         fn = lambda logits: gmd.dla_gmd(
             logits, self.teacher, self.labels, self.features, sigma=.15,
@@ -555,7 +610,10 @@ class GMDTests(unittest.TestCase):
         for kwargs in ({"sigma": 0.}, {"num_samples": 0}, {"student_temp": 0.},
                        {"context_chunk": 0}, {"vocab_chunk": -1}, {"estimator": "bad"},
                        {"amid_lam": 1.1}, {"interp": -.1}, {"interp": 1.1}, {"interp": float("nan")},
-                       {"reverse_weight": -.1}, {"reverse_weight": 1.1}, {"reverse_weight": float("nan")}):
+                       {"reverse_weight": -.1}, {"reverse_weight": 1.1}, {"reverse_weight": float("nan")},
+                       {"fine_weight": -.1}, {"fine_weight": float("nan")}, {"fine_weight": float("inf")},
+                       {"fine_weight": 1., "interp": .5}, {"fine_weight": 1., "interp": 0.},
+                       {"fine_weight": 1., "reverse_weight": .5}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.loss(**kwargs)
 

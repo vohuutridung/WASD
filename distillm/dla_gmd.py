@@ -180,7 +180,8 @@ def _estimate(log_p, log_r, kernel_blocks, estimator, interp=1.0, reverse=False)
     By the KL chain rule either equals its discrete KL minus interp times the
     expected posterior KL. The discrete KL is exact, so only the
     interp-weighted part carries sampling noise. Contexts with infinite
-    discrete KL use pure GMD, whatever interp is.
+    discrete KL use pure GMD, whatever interp is. A negative interp = -c gives
+    KL(p||r) + c * (posterior KL); see fine_weight in dla_gmd.
 
     Q depends on the student, so the reverse gradient is not the derivative of
     the fixed-sample value. Differentiating the integral over z gives, w.r.t.
@@ -358,11 +359,18 @@ class _GMDLoss(torch.autograd.Function):
         return (result,) + (None,) * 17
 
 
+def check_fine_weight(fine_weight, interp, reverse_weight):
+    if not math.isfinite(fine_weight) or fine_weight < 0:
+        raise ValueError("gmd_fine_weight must be finite and nonnegative")
+    if fine_weight and (interp != 1.0 or reverse_weight):
+        raise ValueError("gmd_fine_weight > 0 needs the default gmd_interp=1 and gmd_reverse_weight=0")
+
+
 def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
             context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
             amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
             return_stats=False, fixed_samples=None, adaptive_scale=None,
-            return_bandwidth_stats=False, interp=1.0, reverse_weight=0.0):
+            return_bandwidth_stats=False, interp=1.0, reverse_weight=0.0, fine_weight=0.0):
     """Mean GMD with full vocabulary Monte Carlo samples from the fixed teacher geometry.
 
     interp in [0, 1] selects (1-interp) * KL(p||r) + interp * GMD: 1 is GMD
@@ -370,6 +378,10 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
     reverse_weight in [0, 1] selects the direction of both terms: 0 is
     KL(p||r) and KL(P||Q) (default), 1 is KL(r||p) and KL(Q||P), and values in
     between take the weighted sum, with separate samples for each direction.
+    fine_weight = c > 0 replaces GMD by KL(p||r) + c * E_z KL(rho_p||rho_r),
+    i.e. coarse + (1+c) * fine in the chain rule KL(p||r) = KL(P||Q) + fine.
+    It lies in [KL, (1+c) * KL] and is zero only at p = r. It is forward only
+    and cannot be combined with interp; 0 (default) leaves the loss unchanged.
 
     fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons
     (used for every selected direction).
@@ -393,6 +405,7 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         raise ValueError("gmd_interp must be finite and in [0, 1]")
     if not math.isfinite(reverse_weight) or not 0 <= reverse_weight <= 1:
         raise ValueError("gmd_reverse_weight must be finite and in [0, 1]")
+    check_fine_weight(fine_weight, interp, reverse_weight)
     if estimator not in {"chain", "direct"}:
         raise ValueError("GMD estimator must be chain or direct")
     n = int(labels.ne(-100).sum())
@@ -409,8 +422,8 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
     loss, stats, bandwidths, bandwidth_fallbacks = _GMDLoss.apply(
         logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
         context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
-        amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale, interp,
-        reverse_weight,
+        amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale,
+        -fine_weight if fine_weight else interp, reverse_weight,
     )
     if return_bandwidth_stats:
         return loss, stats, bandwidths, bandwidth_fallbacks

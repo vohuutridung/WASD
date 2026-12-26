@@ -284,6 +284,8 @@ def add_dla_args(parser: argparse.ArgumentParser):
                        help="s in (1-s) * KL + s * GMD, in [0, 1] (1 = pure GMD, 0 = KL on the selected distribution)")
     group.add_argument("--gmd-reverse-weight", type=float, default=0.0,
                        help="direction in [0, 1]: 0 = KL(teacher||student) (forward), 1 = KL(student||teacher) (reverse), else a weighted sum")
+    group.add_argument("--gmd-fine-weight", type=float, default=0.0,
+                       help="c >= 0: if positive, train on KL(p||r) + c * posterior KL = coarse + (1+c) * fine (0 = off)")
     group.add_argument("--gmd-bandwidth", choices=["fixed", "adaptive"], default="fixed",
                        help="fixed run-wide bandwidth (v5) or teacher top-token median per context (v6)")
     group.add_argument("--gmd-sigma", type=float, default=None,

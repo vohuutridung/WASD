@@ -208,6 +208,25 @@ but still pays the kernel cost for diagnostics.
 `gmd_loss` in the logs is `L_s`; `gmd_discrete_fkl` and `gmd_posterior_kl`
 are unweighted, so pure GMD is their difference. `gmd_interp` is recorded too.
 
+### Up-weighting the fine error
+
+Both mixtures use the same kernel, so the KL chain rule on (token, z) gives
+`KL(p||r) = KL(P||Q) + E_z KL(rho_p||rho_r)`: a coarse error, still visible at
+the kernel resolution, plus a fine error in the token identity given z. GMD
+keeps only the coarse error. `--gmd-fine-weight c` (c > 0) instead trains on
+
+```
+L_c = KL(p||r) + c * E_z KL(rho_p||rho_r) = coarse + (1+c) * fine
+```
+
+which penalizes confusions between tokens with similar DLA signatures more,
+not less. `c` is the multiplier of a constraint on the fine error. In
+expectation `KL <= L_c <= (1+c) * KL`, with zero only at p=r. It is forward only and
+cannot be combined with `--gmd-interp` or `--gmd-reverse-weight`. Contexts
+whose discrete KL is infinite keep pure GMD. In the logs `gmd_loss` is `L_c`,
+`gmd_posterior_kl` is the unweighted fine error, `gmd_fine_weight` is `c` and
+`gmd_interp` is null.
+
 ### Reverse direction
 
 `--gmd-reverse-weight eta` trains on
@@ -230,15 +249,16 @@ In the logs, `gmd_discrete_fkl` and `gmd_posterior_kl` follow the selected
 direction: at `eta=1` they are `KL(r||p)` and the reverse posterior KL, and in
 between they are the weighted averages. `gmd_reverse_weight` is recorded too.
 
-`scripts/gpt2/dlakd/train.sh` runs v8: the v5 configuration (fixed bandwidth,
+v8 (commented out in `scripts/gpt2/dlakd/train.sh`) is the v5 configuration (fixed bandwidth,
 scale 0.25) in the reverse direction, with 16 samples instead of 8 because the
-reverse gradient was noisier in synthetic checks. Each listed value is a full
-sequential training with its own run directory and HF folder. None is tuned:
+reverse gradient was noisier in synthetic checks.
+
+The script now runs v10: the v6 configuration (adaptive bandwidth, scale 0.5,
+16 samples) with `--gmd-fine-weight`. Each listed `c` is a full sequential
+training with its own run directory and HF folder. None is tuned:
 
 ```bash
-GMD_REVERSE_WEIGHTS="1.0 0.5" bash scripts/gpt2/dlakd/train.sh
-# s=0 is the discrete KL(r||p) control, without DLA geometry
-GMD_REVERSE_WEIGHTS="1.0" GMD_INTERP=0 bash scripts/gpt2/dlakd/train.sh
+GMD_FINE_WEIGHTS="1.0" bash scripts/gpt2/dlakd/train.sh
 ```
 
 ### Default bandwidth, memory and sampling
@@ -249,6 +269,7 @@ GMD_REVERSE_WEIGHTS="1.0" GMD_INTERP=0 bash scripts/gpt2/dlakd/train.sh
 | `--gmd-estimator` | `chain` | KL chain-rule or `direct` Monte Carlo |
 | `--gmd-interp` | 1.0 | `s` in `(1-s) * KL(p\|\|r) + s * GMD`, in [0, 1]; 1 is pure GMD, 0 is KL |
 | `--gmd-reverse-weight` | 0.0 | Direction in [0, 1]: 0 is forward `KL(P\|\|Q)`, 1 is reverse `KL(Q\|\|P)`, else a weighted sum |
+| `--gmd-fine-weight` | 0.0 | `c >= 0`; if positive, train on `KL(p\|\|r) + c * fine`; 0 is off |
 | `--gmd-bandwidth` | `fixed` | `adaptive` selects a separate teacher-only bandwidth per supervised context |
 | `--gmd-sigma` | auto | Explicit fixed positive bandwidth (fixed mode only) |
 | `--gmd-sigma-scale` | 0.25 | Multiplier of the global (fixed) or local (adaptive) median distance |

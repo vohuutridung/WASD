@@ -40,7 +40,7 @@ from distillm import forward_kl, reverse_kl, js_distance, tv_distance, ab_div, A
 from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
 from distillm.dlakd import dlakd, teacher_forward_with_dla
-from distillm.dla_gmd import dla_gmd, GMDState
+from distillm.dla_gmd import check_fine_weight, dla_gmd, GMDState
 from distillm.dla_metrics import DLAWindow, GMDWindow
 
 from rouge_metric import compute_metrics
@@ -294,7 +294,7 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
                 estimator=args.gmd_estimator, generator=gmd_state.rng(logits.device), return_stats=True,
                 adaptive_scale=gmd_state.sigma_scale if gmd_state.bandwidth == "adaptive" else None,
                 return_bandwidth_stats=True, interp=args.gmd_interp,
-                reverse_weight=args.gmd_reverse_weight,
+                reverse_weight=args.gmd_reverse_weight, fine_weight=args.gmd_fine_weight,
             )
             if loss_details is not None:
                 loss_details.update(gmd_stats=stats, gmd_sigma=sigma,
@@ -428,7 +428,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             raise ValueError("--gmd-interp must be finite and in [0, 1]")
         if not math.isfinite(args.gmd_reverse_weight) or not 0.0 <= args.gmd_reverse_weight <= 1.0:
             raise ValueError("--gmd-reverse-weight must be finite and in [0, 1]")
-        print_rank(f"GMD estimator={args.gmd_estimator}, interp={args.gmd_interp}, reverse_weight={args.gmd_reverse_weight}, samples={args.gmd_num_samples}, "
+        check_fine_weight(args.gmd_fine_weight, args.gmd_interp, args.gmd_reverse_weight)
+        print_rank(f"GMD estimator={args.gmd_estimator}, interp={args.gmd_interp}, reverse_weight={args.gmd_reverse_weight}, fine_weight={args.gmd_fine_weight}, samples={args.gmd_num_samples}, "
                    f"bandwidth={gmd_state.bandwidth}, sigma={args.gmd_sigma if args.gmd_sigma is not None else 'auto'}, "
                    f"sigma_scale={args.gmd_sigma_scale}, "
                    f"context_chunk={args.gmd_context_chunk_size}, vocab_chunk={args.gmd_vocab_chunk_size}")
@@ -475,7 +476,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         if use_gmd:
             metrics.update(
                 gmd_estimator=args.gmd_estimator,
-                gmd_interp=args.gmd_interp,
+                # interp is unused when the fine term is up-weighted.
+                gmd_interp=None if args.gmd_fine_weight else args.gmd_interp,
+                gmd_fine_weight=args.gmd_fine_weight,
                 gmd_reverse_weight=args.gmd_reverse_weight,
                 gmd_num_samples=args.gmd_num_samples,
                 gmd_bandwidth=gmd_state.bandwidth,

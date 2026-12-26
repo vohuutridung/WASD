@@ -176,7 +176,7 @@ class HfApi:
         run = self.root / "stress"
         flags = {
             "--gmd-estimator": "chain", "--gmd-interp": "0.5", "--gmd-reverse-weight": "1.0",
-            "--gmd-num-samples": "16",
+            "--gmd-fine-weight": "1.0", "--gmd-num-samples": "16",
             "--gmd-bandwidth": "adaptive", "--gmd-sigma-scale": "0.5", "--gmd-context-chunk-size": "8",
             "--gmd-vocab-chunk-size": "0", "--gradient-accumulation-steps": "2",
             "--epochs": "1", "--total-iters": "2", "--train-num": "64",
