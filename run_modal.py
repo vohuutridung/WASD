@@ -52,4 +52,5 @@ def run():
 
 @app.local_entrypoint()
 def main():
-    run.remote()
+    job = run.spawn()
+    print("Job ID:", job.object_id)
