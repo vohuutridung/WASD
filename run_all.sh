@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-export HF_TOKEN="hf_xxxxxxxxx"
+: "${HF_TOKEN:?HF_TOKEN is not set}"
+export HF_TOKEN
 
 bash scripts/gpt2/dlakd/setup_0.3B.sh
 echo "Setup done!"
