@@ -4,6 +4,8 @@ The integration test compares uninterrupted training with a fresh process
 restoring a mid-epoch checkpoint. CUDA/real DeepSpeed/Modal require a GPU test.
 """
 from collections import deque, namedtuple
+import argparse
+import ast
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,7 @@ class CheckpointEngine(TinyEngine):
         super().__init__(model, optimizer, accumulation)
         self.scheduler = scheduler
         self.crash_at = crash_at
+        self.saved_tags = []
 
     @property
     def micro_steps(self):
@@ -55,7 +58,7 @@ class CheckpointEngine(TinyEngine):
                 raise InterruptedError("simulated preemption after optimizer step")
 
     def save_checkpoint(self, root, tag, client_state, save_latest):
-        self.assert_tag = tag
+        self.saved_tags.append(tag)
         path = Path(root) / tag
         torch.save({"model": self.module.state_dict(), "client": client_state}, path / "fake_model_states.pt")
         torch.save({"optimizer": self.optimizer.state_dict(), "scheduler": self.scheduler.state_dict(),
@@ -134,7 +137,7 @@ class ResumeTests(unittest.TestCase):
                 "TrainingResume", "restore_rng", "iterator_at", "gmd_snapshot", "restore_gmd",
                 "replay_snapshot", "restore_replay")})
 
-    def run_training(self, directory, crash_at=None, auto_resume=True):
+    def run_training(self, directory, crash_at=None, auto_resume=True, resume_interval=50, hf_interval=2):
         random.seed(111)
         np.random.seed(111)
         torch.manual_seed(111)
@@ -146,7 +149,8 @@ class ResumeTests(unittest.TestCase):
         engine = CheckpointEngine(student, optimizer, scheduler, 2, crash_at)
         datasets = {"train": ResumeDataset(), "dev": ResumeDataset(2), "pt_train": ResumeDataset(6)}
         args = types.SimpleNamespace(
-            auto_resume=auto_resume, deepspeed=True, type="adaptive-amid-dlakd", teacher_model_path="tiny",
+            auto_resume=auto_resume, resume_save_interval=resume_interval,
+            deepspeed=True, type="adaptive-amid-dlakd", teacher_model_path="tiny",
             model_parallel=False, amid_div_order="pr", amid_alpha=-5., amid_lam=.5, amid_div_name="fkl",
             batch_size=2, num_workers=0, lm_data_dir="tiny", lm_coef=1., seed=10,
             dla_objective="gmd", dla_geo_weight=1., dla_eps=1e-8,
@@ -154,7 +158,7 @@ class ResumeTests(unittest.TestCase):
             gmd_context_chunk_size=2, gmd_vocab_chunk_size=0, gmd_estimator="chain",
             save=str(directory), gradient_accumulation_steps=2, student_temp=2., kd_ratio=1.,
             init_threshold=.8, replay_ratio="decreasing", student_gen=True, capacity=4, model_type="gpt2",
-            loss_eps=.1, total_iters=5, epochs=3, mid_log_num=-1, log_interval=3, save_interval=2, eval_interval=2,
+            loss_eps=.1, total_iters=5, epochs=3, mid_log_num=-1, log_interval=3, save_interval=hf_interval, eval_interval=hf_interval,
         )
         tokenizer = types.SimpleNamespace(save_pretrained=lambda path: None)
         self.trainer(args, tokenizer, engine, optimizer, scheduler, datasets, torch.device("cpu"), teacher_model=teacher)
@@ -198,6 +202,50 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual((baseline / "dla_metrics.jsonl").read_text(), (interrupted / "dla_metrics.jsonl").read_text())
             self.assertEqual(len([p for p in (interrupted / ".ds_resume").glob("step-*") if (p / "complete.json").exists()]), 2)
 
+    def test_independent_resume_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline, interrupted = Path(tmp) / "baseline", Path(tmp) / "interrupted"
+            baseline.mkdir(); interrupted.mkdir()
+            # Accumulation=2, DS interval=2, HF/eval interval=3: step 2 is
+            # a DS-only checkpoint, step 3 preserves the evaluated HF model,
+            # and step 5 is always saved even though it is off cadence.
+            base = self.run_training(baseline, resume_interval=2, hf_interval=3)
+            self.assertEqual(base.saved_tags, [f"step-{step:012d}" for step in (2, 3, 4, 5)])
+            with self.assertRaises(InterruptedError):
+                self.run_training(interrupted, crash_at=3, resume_interval=2, hf_interval=3)
+            tag = interrupted / ".ds_resume" / "step-000000000002"
+            state = torch.load(tag / "rank-00000.pt", weights_only=False)
+            self.assertEqual(state["micro_step"], 4)
+            self.assertFalse((interrupted / "2").exists())
+            self.assertEqual((interrupted / "checkpoint_metrics.jsonl").read_text(), "")
+            current = self.run_training(interrupted, resume_interval=2, hf_interval=3)
+            self.assertEqual(current.saved_tags, [f"step-{step:012d}" for step in (3, 4, 5)])
+            for name, param in base.module.state_dict().items():
+                torch.testing.assert_close(param, current.module.state_dict()[name], rtol=0, atol=0, msg=name)
+            self.assertEqual(base.scheduler.state_dict(), current.scheduler.state_dict())
+            for name in ("dla_metrics.jsonl", "checkpoint_metrics.jsonl"):
+                self.assertEqual((baseline / name).read_text(), (interrupted / name).read_text(), name)
+            self.assertEqual(sorted(int(p.name) for p in interrupted.iterdir() if p.is_dir() and p.name.isdigit()), [3, 5])
+            self.assertEqual(sorted(p.name for p in (interrupted / ".ds_resume").glob("step-*")),
+                             ["step-000000000004", "step-000000000005"])
+
+    def test_resume_interval_configuration(self):
+        # Exercise the real runtime parser without importing DeepSpeed.
+        source = ast.parse((Path(__file__).resolve().parents[1] / "arguments.py").read_text())
+        fn = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "add_runtime_args")
+        namespace = {"argparse": argparse, "os": os}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "arguments.py", "exec"), namespace)
+        with patch.dict(os.environ, {}, clear=True):
+            parser = namespace["add_runtime_args"](argparse.ArgumentParser())
+            self.assertEqual(parser.parse_args([]).resume_save_interval, 50)
+            self.assertEqual(parser.parse_args(["--resume-save-interval", "100"]).resume_save_interval, 100)
+        with patch.dict(os.environ, {"DLAKD_RESUME_SAVE_INTERVAL": "75"}):
+            parser = namespace["add_runtime_args"](argparse.ArgumentParser())
+            self.assertEqual(parser.parse_args([]).resume_save_interval, 75)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "must be a positive number"):
+                self.run_training(Path(tmp), resume_interval=0)
+
     def test_recipe_mismatch_and_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -205,7 +253,7 @@ class ResumeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "recipe changed"):
                 resume.TrainingResume(types.SimpleNamespace(save=tmp, seed=2))
         with tempfile.TemporaryDirectory() as tmp:
-            self.run_training(Path(tmp), auto_resume=False)
+            self.run_training(Path(tmp), auto_resume=False, resume_interval=1)
             self.assertFalse((Path(tmp) / ".ds_resume").exists())
 
     def test_commit_is_opt_in(self):

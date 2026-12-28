@@ -419,6 +419,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     student_generator = SampleGenerator(args, tokenizer)
 
     auto_resume = getattr(args, "auto_resume", False)
+    resume_save_interval = getattr(args, "resume_save_interval", 50)
     resume_state = None
     resume_manager = None
     resume_batch = 0
@@ -429,6 +430,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             raise ValueError("--auto-resume and the legacy --resume-step cannot be combined")
         if args.save_interval <= 0:
             raise ValueError("Auto-resume requires periodic checkpointing")
+        if resume_save_interval <= 0:
+            raise ValueError("--resume-save-interval must be a positive number of optimizer steps")
+        print_rank(f"DeepSpeed resume checkpoint cadence: every {resume_save_interval} optimizer steps, plus HF exports and final step")
         resume_manager = TrainingResume(args)
         resume_state = resume_manager.load(model)
 
@@ -774,9 +778,12 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 # total_res.append([step]+cur_res)
                 model.train()
 
-            # Save the resumable state AFTER validation and threshold updates.
-            # This checkpoint is separate from numeric HF model exports.
-            if auto_resume and checkpoint_saved:
+            # Save the resumable state independently of HF exports/validation,
+            # but always commit at HF checkpoint boundaries as well so a best
+            # checkpoint and its validation survive an immediate interruption.
+            # Only save after an optimizer update, never mid-accumulation.
+            if (auto_resume and step % args.gradient_accumulation_steps == 0
+                    and (checkpoint_saved or final_resume_step or global_step % resume_save_interval == 0)):
                 next_batch = it + 1
                 next_epoch = epoch
                 if next_batch == len(train_dataloader):

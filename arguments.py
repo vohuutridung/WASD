@@ -53,6 +53,9 @@ def add_runtime_args(parser: argparse.ArgumentParser):
     group.add_argument("--auto-resume", action="store_true",
                        default=os.getenv("DLAKD_AUTO_RESUME") == "1",
                        help="Opt in to full DeepSpeed training-state checkpoint/resume.")
+    group.add_argument("--resume-save-interval", type=int,
+                       default=os.getenv("DLAKD_RESUME_SAVE_INTERVAL", "50"),
+                       help="DeepSpeed resume checkpoint interval in optimizer steps (auto-resume only).")
     group.add_argument('--resume-step', type=int, default=0,
                        help='Resume training after this completed global optimizer step.')
     group.add_argument('--resume-prev-avg-loss', type=float, default=None,

@@ -651,7 +651,19 @@ AMiD adaptive threshold, validation loss, replay buffer, data-loader cursors,
 and in-flight logging statistics. A completion manifest is published only
 after syncing the underlying files to the v2 Volume. A second sync persists
 the manifest; the two newest complete DeepSpeed checkpoints are retained.
-The default training launcher saves at the existing epoch-sized interval.
+By default, DeepSpeed resume checkpoints are saved every **50 optimizer steps**
+(after gradient accumulation), plus at HF-export boundaries and the final step.
+The existing epoch-sized HF checkpoint and validation intervals stay unchanged.
+To change the cadence for a new Modal run:
+
+```bash
+modal run --detach run_modal.py --resume-save-interval 100
+```
+
+Alternatively set `RESUME_SAVE_INTERVAL` in `run_modal.py`, or pass
+`--resume-save-interval 100` directly to an auto-resume training launcher.
+The interval is part of the run configuration; automatic and manual retries
+reuse it. Runs pinned to the previous implementation retain their old cadence.
 
 A retry skips an already finished training loop and retries the existing HF
 upload if needed. Logs and newer numeric model exports are rolled back to

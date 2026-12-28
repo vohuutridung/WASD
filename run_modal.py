@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 from uuid import uuid4
+from typing import Optional
 
 import modal
 
@@ -17,6 +18,7 @@ CPU = 8
 RAM_GB = 32
 TIMEOUT_HOURS = 24
 MAX_RETRIES = 10
+RESUME_SAVE_INTERVAL = 50  # optimizer steps (independent of HF/eval interval)
 
 REPO_URL = "https://github.com/vohuutridung/WASD.git"
 BRANCH = "dlakd"
@@ -63,7 +65,7 @@ def _atomic_write(path, value):
     retries=modal.Retries(initial_delay=0.0, max_retries=MAX_RETRIES),
     single_use_containers=True,
 )
-def run(run_id: str):
+def run(run_id: str, resume_save_interval: Optional[int] = None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run_id):
         raise ValueError("run-id must contain only letters, digits, hyphens or underscores")
     root = Path(VOLUME_PATH) / "runs" / run_id
@@ -72,6 +74,20 @@ def run(run_id: str):
     config = {"repo": REPO_URL, "branch": BRANCH, "script": SCRIPT,
               "script_args": SCRIPT_ARGS, "gpu": GPU, "python": PYTHON_VERSION}
     previous = json.loads(metadata_path.read_text()) if metadata_path.exists() else None
+    if resume_save_interval is not None and resume_save_interval <= 0:
+        raise ValueError("resume-save-interval must be positive")
+    if previous is None:
+        interval = RESUME_SAVE_INTERVAL if resume_save_interval is None else resume_save_interval
+    else:
+        saved_interval = previous["config"].get("resume_save_interval")
+        if saved_interval is None and resume_save_interval is not None:
+            raise ValueError("Existing run is pinned to the old checkpoint cadence; choose a new run-id")
+        interval = saved_interval if resume_save_interval is None else resume_save_interval
+    # Old runs retain their original metadata/recipe and checkpoint cadence.
+    if interval is not None:
+        if interval <= 0:
+            raise ValueError("resume-save-interval must be positive")
+        config["resume_save_interval"] = interval
     if previous and previous["config"] != config:
         raise ValueError("Run configuration changed: choose a new run-id")
     if (root / "finished").is_file():
@@ -86,6 +102,8 @@ def run(run_id: str):
         subprocess.run(["git", "checkout", "--detach", previous["revision"]], cwd=REPO_DIR, check=True)
     if not all((Path(REPO_DIR) / name).is_file() for name in ("training_resume.py", "modal_commit.py")):
         raise RuntimeError("Remote repo lacks the resume implementation; commit and push the updated branch first")
+    if interval is not None and "--resume-save-interval" not in (Path(REPO_DIR) / "arguments.py").read_text():
+        raise RuntimeError("Remote repo lacks the configurable resume interval; commit and push the updated branch first")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, text=True).strip()
     if previous is None:
         _atomic_write(metadata_path, json.dumps({"config": config, "revision": revision}, indent=2))
@@ -103,6 +121,9 @@ def run(run_id: str):
     env = dict(os.environ, DLAKD_AUTO_RESUME="1", DLAKD_REPO_REVISION=revision,
                DLAKD_MODAL_RUN_ROOT=str(root), DLAKD_MODAL_SETUP_MARKER=str(root / "setup-complete"),
                DLAKD_MODAL_VOLUME_PATH=VOLUME_PATH)
+    if interval is not None:
+        env["DLAKD_RESUME_SAVE_INTERVAL"] = str(interval)
+        print(f"DeepSpeed resume interval: {interval} optimizer steps", flush=True)
     subprocess.run(["bash", SCRIPT, *SCRIPT_ARGS], cwd=REPO_DIR, env=env, check=True)
     # Mark success only after training and the existing HF upload finish.
     volume.commit()
@@ -111,11 +132,13 @@ def run(run_id: str):
 
 
 @app.local_entrypoint()
-def main(run_id: str = ""):
+def main(run_id: str = "", resume_save_interval: Optional[int] = None):
     # Same ID is passed to every automatic retry; use --run-id to manually
     # reopen a stopped job. Omit it for a new independent experiment.
+    if resume_save_interval is not None and resume_save_interval <= 0:
+        raise ValueError("resume-save-interval must be positive")
     run_id = run_id or uuid4().hex[:12]
     print("Run ID:", run_id, flush=True)
-    job = run.spawn(run_id)
+    job = run.spawn(run_id, resume_save_interval)
     print("Job ID:", job.object_id, flush=True)
     job.get()
