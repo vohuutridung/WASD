@@ -42,6 +42,8 @@ from distillm import SampleGenerator, ReplayBuffer
 from distillm.dlakd import dlakd, teacher_forward_with_dla
 from distillm.dla_gmd import dla_gmd, GMDState
 from distillm.dla_metrics import DLAWindow, GMDWindow
+from training_resume import (TrainingResume, capture_rng, restore_rng, iterator_at,
+                             gmd_snapshot, restore_gmd, replay_snapshot, restore_replay)
 
 from rouge_metric import compute_metrics
 
@@ -413,12 +415,35 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         pt_train_dataloader = DataLoader(dataset['pt_train'], sampler=pt_sampler, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=dataset["pt_train"].collate)
         pt_train_iter = iter(pt_train_dataloader)
 
+    pt_batches_consumed = 0
     student_generator = SampleGenerator(args, tokenizer)
+
+    auto_resume = getattr(args, "auto_resume", False)
+    resume_state = None
+    resume_manager = None
+    resume_batch = 0
+    if auto_resume:
+        if not args.save or not getattr(args, "deepspeed", False) or not use_dlakd:
+            raise ValueError("Auto-resume requires a DeepSpeed DLAKD training run and --save")
+        if getattr(args, "resume_step", 0):
+            raise ValueError("--auto-resume and the legacy --resume-step cannot be combined")
+        if args.save_interval <= 0:
+            raise ValueError("Auto-resume requires periodic checkpointing")
+        resume_manager = TrainingResume(args)
+        resume_state = resume_manager.load(model)
 
     resume_step = int(getattr(args, "resume_step", 0) or 0)
     if resume_step < 0:
         raise ValueError("--resume-step must be >= 0")
-    if resume_step:
+    if resume_state is not None:
+        start_epoch = resume_state["next_epoch"]
+        resume_batch = resume_state["next_batch"]
+        step = resume_state["micro_step"] + 1
+        global_step = resume_state["step"] + 1
+        if global_step > args.total_iters + 1:
+            raise ValueError("DeepSpeed checkpoint exceeds configured training horizon")
+        print_rank(f"DeepSpeed resumed at optimizer step {global_step}, epoch {start_epoch}, batch {resume_batch}")
+    elif resume_step:
         if args.train_iters_per_epoch <= 0:
             raise ValueError("--resume-step requires --train-iters-per-epoch")
         if resume_step % args.train_iters_per_epoch != 0:
@@ -463,7 +488,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     # a run directory is reused. The text log remains unchanged.
     # A resumed run keeps the previous metrics so later checkpoint selection
     # still sees the full history.
-    if args.save and dist.get_rank() == 0 and not resume_step:
+    if args.save and dist.get_rank() == 0 and not resume_step and resume_state is None:
         with open(os.path.join(args.save, "checkpoint_metrics.jsonl"), "w"):
             pass
         if use_dlakd:
@@ -527,13 +552,26 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         return " | ".join(f"{key}: {metrics[key]:.6g}" if metrics[key] is not None else f"{key}: n/a" for key in keys)
 
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
-    # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
-    prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
-    resume_prev_avg_loss = getattr(args, "resume_prev_avg_loss", None)
-    if resume_step and resume_prev_avg_loss is not None:
-        prev_avg_loss = resume_prev_avg_loss
-        print_rank(f"Restored adaptive prev_avg_loss={prev_avg_loss} threshold={adaptive_threshold}")
-    replay_buffer = ReplayBuffer(args)
+    if resume_state is not None:
+        replay_buffer = ReplayBuffer(args)
+        adaptive_threshold = resume_state["adaptive_threshold"]
+        prev_avg_loss = resume_state["prev_avg_loss"]
+        restore_replay(replay_buffer, resume_state["replay"])
+        restore_gmd(gmd_state, resume_state["gmd"], device)
+        if use_dlakd:
+            dla_window.__dict__.update(resume_state["dla_window"])
+        last_dla_info = resume_state["last_dla_info"]
+        total_loss, total_distil_loss, total_time = resume_state["log_totals"]
+        if "pt_train" in dataset:
+            pt_batches_consumed = resume_state["pt_batches_consumed"]
+            pt_train_iter = iterator_at(pt_train_dataloader, pt_batches_consumed)
+    else:
+        prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
+        resume_prev_avg_loss = getattr(args, "resume_prev_avg_loss", None)
+        if resume_step and resume_prev_avg_loss is not None:
+            prev_avg_loss = resume_prev_avg_loss
+            print_rank(f"Restored adaptive prev_avg_loss={prev_avg_loss} threshold={adaptive_threshold}")
+        replay_buffer = ReplayBuffer(args)
 
     total_res = []
 
@@ -542,11 +580,20 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     else:
         mat_K, mat_Kt = None, None
 
+    # Restore only after initialization/reconstruction, which may consume RNG.
+    if resume_state is not None:
+        restore_rng(resume_state["rng"])
     for epoch in range(start_epoch, args.epochs):
+        if auto_resume and global_step > args.total_iters:
+            break  # final checkpoint already completed; only upload remains
         sampler.set_epoch(epoch)
 
         model.train()
-        for it, (model_batch, no_model_batch, gen_data) in enumerate(train_dataloader):
+        if auto_resume and epoch == start_epoch and resume_batch:
+            batches = enumerate(iterator_at(train_dataloader, resume_batch, preserve_rng=True), resume_batch)
+        else:
+            batches = enumerate(train_dataloader)
+        for it, (model_batch, no_model_batch, gen_data) in batches:
             dataset["train"].move_to_device(model_batch, no_model_batch, gen_data, device)
 
             if args.lm_data_dir is not None:
@@ -557,6 +604,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                     pt_train_iter = iter(pt_train_dataloader)
                     # pt_model_batch, pt_no_model_batch, pt_gen_data = pt_train_iter.next()
                     pt_model_batch, pt_no_model_batch, pt_gen_data = next(pt_train_iter)
+                    pt_batches_consumed = 0
+                if auto_resume:
+                    pt_batches_consumed += 1
 
                 dataset["pt_train"].move_to_device(pt_model_batch, pt_no_model_batch, pt_gen_data, device)
 
@@ -695,7 +745,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
             # Checkpointing
             checkpoint_saved = False
-            if args.save and args.save_interval and global_step % args.save_interval == 0 and step % args.gradient_accumulation_steps == 0:
+            final_resume_step = auto_resume and global_step == args.total_iters
+            if args.save and args.save_interval and (global_step % args.save_interval == 0 or final_resume_step) and step % args.gradient_accumulation_steps == 0:
                 save_dir_path = os.path.join(args.save, str(global_step))
                 if args.model_parallel:
                     raise NotImplementedError
@@ -709,7 +760,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 checkpoint_saved = True
 
             # Evaluation
-            if args.eval_interval and global_step % args.eval_interval == 0 and step % args.gradient_accumulation_steps == 0:
+            if args.eval_interval and (global_step % args.eval_interval == 0 or final_resume_step) and step % args.gradient_accumulation_steps == 0:
                 # curr_avg_loss, cur_res = evaluate(args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold)
                 curr_avg_loss = evaluate(
                     args, tokenizer, model, dataset["dev"], "dev", epoch, device, adaptive_threshold,
@@ -722,6 +773,22 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                         prev_avg_loss = curr_avg_loss
                 # total_res.append([step]+cur_res)
                 model.train()
+
+            # Save the resumable state AFTER validation and threshold updates.
+            # This checkpoint is separate from numeric HF model exports.
+            if auto_resume and checkpoint_saved:
+                next_batch = it + 1
+                next_epoch = epoch
+                if next_batch == len(train_dataloader):
+                    next_epoch, next_batch = epoch + 1, 0
+                resume_manager.save_checkpoint(model, global_step, {
+                    "micro_step": step, "next_epoch": next_epoch, "next_batch": next_batch,
+                    "pt_batches_consumed": pt_batches_consumed,
+                    "adaptive_threshold": adaptive_threshold, "prev_avg_loss": prev_avg_loss,
+                    "replay": replay_snapshot(replay_buffer), "gmd": gmd_snapshot(gmd_state),
+                    "dla_window": vars(dla_window), "last_dla_info": last_dla_info,
+                    "log_totals": (total_loss, total_distil_loss, total_time),
+                })
 
             # `step` is the 1-based index of the microbatch that just ran.
             # Advance the optimizer-step counter only after its accumulation
@@ -860,8 +927,10 @@ def main():
 
     if dist.get_rank() == 0:
         print_args(args)
-        with open(os.path.join(args.save, "args.json"), "w") as f:
-            json.dump(vars(args), f)
+        args_path = os.path.join(args.save, "args.json")
+        if not getattr(args, "auto_resume", False) or not os.path.exists(args_path):
+            with open(args_path, "w") as f:
+                json.dump(vars(args), f)
 
     device = torch.cuda.current_device()
     cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -881,6 +950,9 @@ def main():
     ### args.fp32 = not ds_config["fp16"]["enabled"]
     args.fp32 = False
 
+    if getattr(args, "auto_resume", False):
+        # Include effective DeepSpeed config in compatibility checks.
+        args.resume_ds_config = ds_config.copy()
     args.deepspeed_config = None
 
     # get the tokenizer

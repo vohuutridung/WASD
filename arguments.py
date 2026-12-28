@@ -50,6 +50,9 @@ def add_runtime_args(parser: argparse.ArgumentParser):
     group.add_argument('--base-path', type=str, default=None, help='Path to the project base directory.')
     group.add_argument('--load', type=str, default=None,
                        help='Path to a directory containing a model checkpoint.')
+    group.add_argument("--auto-resume", action="store_true",
+                       default=os.getenv("DLAKD_AUTO_RESUME") == "1",
+                       help="Opt in to full DeepSpeed training-state checkpoint/resume.")
     group.add_argument('--resume-step', type=int, default=0,
                        help='Resume training after this completed global optimizer step.')
     group.add_argument('--resume-prev-avg-loss', type=float, default=None,

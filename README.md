@@ -614,3 +614,65 @@ booktitle={The Fortieth Annual Conference on Neural Information Processing Syste
 year={2026},
 }
 ```
+
+## Modal: persistent, resumable DLAKD training (opt-in)
+
+`run_modal.py` enables full DeepSpeed training-state checkpoints in a Modal
+Volume v2 (`dlakd-storage-v2`). The ordinary Vast.ai workflow is unchanged:
+`bash run_all.sh` still creates only its original Hugging Face checkpoints,
+unless `--auto-resume` or `DLAKD_AUTO_RESUME=1` is explicitly selected.
+
+Commit and push the updated `dlakd` branch **before** starting the Modal job;
+the launcher clones the remote repository. Start a new run with:
+
+```bash
+modal run --detach run_modal.py
+```
+
+Record the printed run ID (different from the Modal job ID). Automatic
+retries use this same ID and the same Git commit. If the job is no longer
+retrying, manually reopen it with:
+
+```bash
+modal run --detach run_modal.py --run-id YOUR_RUN_ID
+```
+
+Do not run two live jobs with the same run ID. To try another recipe, use a
+new ID (the default). Each run has isolated `results`, `processed_data`,
+`data`, and `checkpoints` directories under `/storage/runs/<run-id>`; data is
+reused on retries of that run, not shared across different run IDs. The
+successful setup marker prevents repeating the setup stage in `run_all.sh`.
+
+Resume checkpoints are stored in `.ds_resume/step-*` inside each training
+output directory, separately from the numeric Hugging Face exports used for
+best-checkpoint selection. All ranks call DeepSpeed's checkpoint APIs, and
+rank-local sidecars contain RNG state (Python, NumPy, Torch CPU/CUDA and GMD),
+AMiD adaptive threshold, validation loss, replay buffer, data-loader cursors,
+and in-flight logging statistics. A completion manifest is published only
+after syncing the underlying files to the v2 Volume. A second sync persists
+the manifest; the two newest complete DeepSpeed checkpoints are retained.
+The default training launcher saves at the existing epoch-sized interval.
+
+A retry skips an already finished training loop and retries the existing HF
+upload if needed. Logs and newer numeric model exports are rolled back to
+the selected durable checkpoint to prevent duplicate/stale metrics.
+The run's configuration (including GPU count, batch size, accumulation,
+DeepSpeed configuration, dependencies and Git revision) must stay compatible.
+Do not reuse a run ID for a different experiment. This is ordinary ZeRO-1
+resume, not elastic training across a different world size or guaranteed
+bitwise equality across GPU hardware/configurations. Data-loader cursor
+reconstruction assumes the current deterministic LM dataset and collator.
+
+Offline verification (real DLAKD loop + simulated DeepSpeed API, no GPU):
+
+```bash
+python tools/test_training_resume.py
+python tools/test_gmd_pipeline.py
+python tools/test_hf_upload.py
+```
+
+For production use, first verify a short real CUDA/DeepSpeed run with a
+checkpoint and a forced restart. `modal volume ls dlakd-storage-v2` lists
+the persistent data. The volume also retains HF exports and model/data
+files; remove unwanted run directories explicitly after preserving any
+needed artifacts.

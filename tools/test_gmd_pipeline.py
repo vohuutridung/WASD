@@ -79,7 +79,7 @@ class TinyEngine:
             self.updates += 1
 
 
-def load_training_functions():
+def load_training_functions(**overrides):
     # Extract only the actual three functions (no DeepSpeed imports or main).
     # Their implementation remains sourced from finetune.py, not a duplicate.
     tree = ast.parse((ROOT / "finetune.py").read_text())
@@ -111,6 +111,7 @@ def load_training_functions():
         dla_gmd=gmd.dla_gmd, GMDState=gmd.GMDState, GMDWindow=metrics.GMDWindow,
         DLAWindow=metrics.DLAWindow,
     )
+    namespace.update(overrides)
     exec(compile(source, str(ROOT / "finetune.py"), "exec"), namespace)
     return namespace["finetune"]
 
