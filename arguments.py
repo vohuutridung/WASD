@@ -276,8 +276,15 @@ def add_wd_args(parser: argparse.ArgumentParser):
 
 def add_dla_args(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("dla", "DLA-KD configurations (standalone or with AMiD)")
-    group.add_argument("--dla-objective", choices=["gmd", "legacy"], default="gmd",
-                       help="DLA distillation objective (legacy = FKL + beta_geo * MMD)")
+    group.add_argument("--dla-objective", choices=["gmd", "legacy", "pg"], default="gmd",
+                       help="GMD, legacy FKL + beta_geo * MMD, or Probability Gradient weighted FKL")
+    group.add_argument("--pg-rule", choices=["tangent", "mean", "doc", "center", "uniform"], default="tangent",
+                       help="PG alignment rule computed within each local microbatch")
+    group.add_argument("--pg-alpha", type=float, default=0.5, help="PG weight strength in [0, 0.5]")
+    group.add_argument("--pg-reduction", choices=["sample", "token"], default="sample",
+                       help="average KL over nonempty samples or over all supervised tokens")
+    group.add_argument("--pg-chunk-size", type=int, default=128,
+                       help="maximum supervised positions per full-vocabulary PG/KL chunk")
     group.add_argument("--gmd-estimator", choices=["chain", "direct"], default="chain",
                        help="KL chain-rule variance reduction or direct Monte Carlo estimate")
     group.add_argument("--gmd-interp", type=float, default=1.0,

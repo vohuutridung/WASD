@@ -155,6 +155,55 @@ Extra arguments are appended as the last (quoted) argument of the script, e.g. t
 bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ./ 2012 1 -5 0.5 32 0.0001 abl_wass "--amid-div-name wass"
 ```
 
+## Probability Gradient (PG)
+
+Run from the repository root after the same setup as GMD. Each completed run uploads
+its best checkpoint and logs to `sonspeed/DLA-KD` under
+`gpt2-xl-to-base/pg/20epochs_amid_t2_<rule>_a<alpha>_<reduction>`.
+
+```bash
+# Default: tangent, alpha 0.5, equal weight per nonempty sample
+bash scripts/gpt2/pg/train.sh
+
+# Matched controls, one training run per rule
+PG_RULES="uniform mean doc center" bash scripts/gpt2/pg/train.sh
+
+# Optional baseline with equal weight per token, matching the old KL reduction
+PG_RULES=uniform PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
+```
+
+The launcher reuses GPT-2 XL → base, Dolly, OpenWebText, adaptive generation,
+AMiD (alpha −5, lambda 0.5), batch size 16 on one GPU, accumulation 2,
+learning rate 1e−4, 20 epochs and seed 10. It selects `--dla-objective pg`.
+The default GMD launcher stays unchanged. PG needs a shared vocabulary with
+identical token IDs and uses no DLA hooks or bandwidth calibration.
+
+For each supervised position, normalize `softmax(student / 2) - softmax(teacher)`
+to a unit vector before AMiD. Each row of the local microbatch is one sample.
+Scoring excludes ignored labels and empty samples. Accumulation does not combine
+reference sets. The reference excludes the current sample in every alignment rule.
+
+| PG_RULES | Score |
+| --- | --- |
+| uniform | Always use weight one |
+| mean | Dot product with the mean direction of all other tokens |
+| doc | Dot product with the average of the other sample means |
+| center | Subtract the within-sample mean from the doc score |
+| tangent | Project the doc reference perpendicular to the current sample mean before the dot product |
+
+Divide scores by their RMS over valid tokens plus a small epsilon, take tanh,
+then subtract the within-sample average of the transformed scores. Multiply
+by `PG_ALPHA` (0 to 0.5) and add one. These detached weights average one per
+sample. With fewer than two nonempty samples, all valid tokens get weight one.
+The loss averages weighted KL(teacher || AMiD assistant) first within each
+sample, then across nonempty samples. `PG_REDUCTION=token` averages directly
+over valid tokens. Use the same reduction when comparing rules.
+
+`PG_CHUNK_SIZE` (default 128) limits positions per full-vocabulary chunk.
+`dla_metrics.jsonl` records the rule, reduction, valid sample and token counts,
+weight mean and standard deviation, and KD loss. Run the CPU checks with
+`python3 tools/test_probability_gradient.py`.
+
 ## DLA-GMD (default DLA objective, experimental)
 
 Both DLA launchers now default to **DLA-induced Gaussian mixture divergence

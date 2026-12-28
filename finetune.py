@@ -39,6 +39,7 @@ from utils import get_tokenizer, get_model
 from distillm import forward_kl, reverse_kl, js_distance, tv_distance, ab_div, AKL, alphanet, bdkd
 from distillm import skewed_forward_kl, skewed_reverse_kl
 from distillm import SampleGenerator, ReplayBuffer
+from distillm.probability_gradient import pg_loss, PGWindow
 from distillm.dlakd import dlakd, teacher_forward_with_dla
 from distillm.dla_gmd import check_fine_weight, dla_gmd, GMDState
 from distillm.dla_metrics import DLAWindow, GMDWindow
@@ -267,11 +268,21 @@ def get_distil_loss(args, tokenizer, model, teacher_model, model_batch, no_model
         labels = no_model_batch["label"]
         with torch.no_grad():
             teacher_model.eval()
-            if args.dla_objective == 'gmd' or args.dla_geo_weight > 0:
+            if args.dla_objective == "gmd" or (args.dla_objective == "legacy" and args.dla_geo_weight > 0):
                 teacher_logits, features = teacher_forward_with_dla(teacher_model, model_batch, labels)
             else:
                 teacher_logits = teacher_model(**model_batch, use_cache=False).logits
                 features = None
+        if args.dla_objective == "pg":
+            loss, stats = pg_loss(
+                logits, teacher_logits, labels, rule=args.pg_rule, alpha=args.pg_alpha,
+                reduction=args.pg_reduction, chunk_size=args.pg_chunk_size,
+                student_temp=args.student_temp, amid_alpha=args.amid_alpha,
+                amid_lam=args.amid_lam if "amid" in args.type else 0.0,
+            )
+            if loss_details is not None:
+                loss_details["pg_stats"] = stats
+            return loss
         if args.dla_objective == "gmd":
             if gmd_state is None:
                 raise ValueError("GMD requires a run-local bandwidth/RNG state")
@@ -386,6 +397,12 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     if use_dlakd and teacher_model is None:
         raise ValueError("DLA-KD requires --teacher-model-path")
     use_gmd = use_dlakd and args.dla_objective == "gmd"
+    use_pg = use_dlakd and args.dla_objective == "pg"
+    if use_pg:
+        if not 0 <= args.pg_alpha <= 0.5 or args.pg_chunk_size <= 0:
+            raise ValueError("PG requires --pg-alpha in [0, 0.5] and positive --pg-chunk-size")
+        print_rank(f"PG rule={args.pg_rule}, alpha={args.pg_alpha}, reduction={args.pg_reduction}, "
+                   f"chunk={args.pg_chunk_size}, student_temp={args.student_temp}")
     use_dla_amid = use_dlakd and "amid" in args.type
     if use_dla_amid and args.amid_div_order != "pr":
         raise ValueError("DLA-KD + AMiD supports only --amid-div-order pr")
@@ -434,6 +451,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                    f"sigma_scale={args.gmd_sigma_scale}, "
                    f"context_chunk={args.gmd_context_chunk_size}, vocab_chunk={args.gmd_vocab_chunk_size}")
     def new_dla_window():
+        if use_pg:
+            return PGWindow()
         return GMDWindow(args.gmd_num_samples) if use_gmd else DLAWindow(args.dla_geo_weight)
     dla_window = new_dla_window() if use_dlakd else None
     last_dla_info = None
@@ -473,6 +492,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
             kd_loss=total_distil_loss / dla_window.micro_batches,
             partial_window=partial,
         )
+        if use_pg:
+            metrics.update(pg_rule=args.pg_rule, pg_alpha=args.pg_alpha,
+                           pg_reduction=args.pg_reduction, pg_chunk_size=args.pg_chunk_size)
         if use_gmd:
             metrics.update(
                 gmd_estimator=args.gmd_estimator,
@@ -497,6 +519,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         if args.save:
             save_rank(json.dumps(metrics, allow_nan=False), os.path.join(args.save, "dla_metrics.jsonl"))
         dla_window = new_dla_window()
+        if use_pg:
+            keys = ("kd_loss", "pg_weight_mean", "pg_weight_std")
+            return " | ".join(f"{key}: {metrics[key]:.6g}" if metrics[key] is not None else f"{key}: n/a" for key in keys)
         if use_gmd:
             keys = ("gmd_loss", "gmd_direct_mc", "gmd_discrete_fkl", "gmd_posterior_kl",
                     "gmd_geometry_ratio", "gmd_sigma", "gmd_sigma_std", "gmd_sigma_p10",
@@ -615,7 +640,11 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                 total_distil_loss += global_distil_loss
             if use_dlakd:
                 # One collective for losses and additive token-level gradient moments.
-                if use_gmd:
+                if use_pg:
+                    details = loss_details["pg_stats"]
+                    dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)
+                    dla_window.add(*details.tolist())
+                elif use_gmd:
                     details = torch.cat([loss_details["gmd_stats"],
                                          loss_details["gmd_sigma_fallbacks"].reshape(1)])
                     dist.all_reduce(details, dist.ReduceOp.SUM, group=dp_group)

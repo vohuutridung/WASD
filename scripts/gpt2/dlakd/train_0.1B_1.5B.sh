@@ -62,7 +62,7 @@ if (( $# > 6 )); then
             --hf-private) HF_PUBLIC=0; HF_VISIBILITY_SET=1; shift ;;
             --save) SAVE_PATH=${2:?"--save requires a directory"}; shift 2 ;;
             --save=*) SAVE_PATH=${1#--save=}; shift ;;
-            --dla-objective) OBJECTIVE=${2:?"--dla-objective requires gmd or legacy"}; TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
+            --dla-objective) OBJECTIVE=${2:?"--dla-objective requires gmd, pg or legacy"}; TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
             --dla-objective=*) OBJECTIVE=${1#*=}; TRAIN_EXTRA+=("$1"); shift ;;
             --dla-geo-weight) LEGACY_BETA=${2:?"--dla-geo-weight requires beta"}; LEGACY_FLAG="$1"; TRAIN_EXTRA+=("$1" "$2"); shift 2 ;;
             --dla-geo-weight=*) LEGACY_BETA=${1#*=}; LEGACY_FLAG="--dla-geo-weight"; TRAIN_EXTRA+=("$1"); shift ;;
@@ -83,15 +83,15 @@ elif [[ -n "$HF_PATH_IN_REPO" || "$HF_VISIBILITY_SET" -eq 1 ]]; then
 fi
 
 case "$OBJECTIVE" in
-    gmd)
+    gmd|pg)
         if [[ -n "$LEGACY_FLAG" ]]; then
-            echo "$LEGACY_FLAG is legacy-only; use --dla-objective legacy, or remove the flag for GMD." >&2
+            echo "$LEGACY_FLAG is legacy-only; use --dla-objective legacy, or remove the flag for $OBJECTIVE." >&2
             exit 2
         fi
-        OBJECTIVE_TAG=gmd
+        OBJECTIVE_TAG="$OBJECTIVE"
         ;;
     legacy) OBJECTIVE_TAG="beta${LEGACY_BETA}" ;;
-    *) echo "Unknown DLA objective: $OBJECTIVE (expected gmd or legacy)" >&2; exit 2 ;;
+    *) echo "Unknown DLA objective: $OBJECTIVE (expected gmd, pg or legacy)" >&2; exit 2 ;;
 esac
 if [[ -z "$SAVE_PATH" ]]; then
     SAVE_PATH="${BASE_PATH}/results/gpt2/train/0.1B_1.5B#dlakd/${RUN_PREFIX}_${OBJECTIVE_TAG}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
