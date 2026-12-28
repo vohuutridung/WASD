@@ -415,7 +415,33 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     student_generator = SampleGenerator(args, tokenizer)
 
-    step, global_step = 1, 1
+    resume_step = int(getattr(args, "resume_step", 0) or 0)
+    if resume_step < 0:
+        raise ValueError("--resume-step must be >= 0")
+    if resume_step:
+        if args.train_iters_per_epoch <= 0:
+            raise ValueError("--resume-step requires --train-iters-per-epoch")
+        if resume_step % args.train_iters_per_epoch != 0:
+            raise ValueError("--resume-step must land on an epoch boundary")
+        start_epoch = resume_step // args.train_iters_per_epoch
+        if start_epoch >= args.epochs:
+            raise ValueError("--resume-step is past the configured training horizon")
+        step = resume_step * args.gradient_accumulation_steps + 1
+        global_step = resume_step + 1
+        if lr_scheduler is not None:
+            for _ in range(resume_step):
+                lr_scheduler.step()
+            resumed_lr = lr_scheduler.get_last_lr()[0]
+            if optimizer is not None:
+                for group in optimizer.param_groups:
+                    group["lr"] = resumed_lr
+        print_rank(
+            f"Resuming after global step {resume_step}: start_epoch={start_epoch}, "
+            f"next_global_step={global_step}, lr={lr_scheduler.get_last_lr()[0] if lr_scheduler is not None else 'n/a'}"
+        )
+    else:
+        start_epoch = 0
+        step, global_step = 1, 1
     total_loss, total_distil_loss, total_time = 0.0, 0.0, 0.0
     gmd_state = None
     if use_gmd:
@@ -435,7 +461,9 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     # Record only validations paired with a checkpoint saved in this run.
     # Reset the index to avoid mixing scores from different experiments when
     # a run directory is reused. The text log remains unchanged.
-    if args.save and dist.get_rank() == 0:
+    # A resumed run keeps the previous metrics so later checkpoint selection
+    # still sees the full history.
+    if args.save and dist.get_rank() == 0 and not resume_step:
         with open(os.path.join(args.save, "checkpoint_metrics.jsonl"), "w"):
             pass
         if use_dlakd:
@@ -501,6 +529,10 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     adaptive_threshold = args.init_threshold if "adaptive" in args.type else None
     # prev_avg_loss, _ = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
     prev_avg_loss = evaluate(args, tokenizer, model, dataset["dev"], "dev", 0, device, adaptive_threshold)
+    resume_prev_avg_loss = getattr(args, "resume_prev_avg_loss", None)
+    if resume_step and resume_prev_avg_loss is not None:
+        prev_avg_loss = resume_prev_avg_loss
+        print_rank(f"Restored adaptive prev_avg_loss={prev_avg_loss} threshold={adaptive_threshold}")
     replay_buffer = ReplayBuffer(args)
 
     total_res = []
@@ -510,7 +542,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     else:
         mat_K, mat_Kt = None, None
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         sampler.set_epoch(epoch)
 
         model.train()

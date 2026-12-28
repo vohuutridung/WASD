@@ -70,8 +70,8 @@ set -e
 
 # v1 medium
 bash scripts/gpt2/dlakd/train_0.3B_1.5B.sh \
-  ./ 2012 1 16 0.0001 v1 \
-  --gradient-accumulation-steps 2 \
+  ./ 2012 1 8 0.0001 v1 \
+  --gradient-accumulation-steps 4 \
   --epochs 20 \
   --gmd-num-samples 16 \
   --gmd-sigma-scale 0.25 \
