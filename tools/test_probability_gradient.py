@@ -35,6 +35,18 @@ def dense_weights(student, teacher, labels, rule, temperature=2.):
         return valid.to(student)
     unit = F.normalize((student[valid] / temperature).softmax(-1) - teacher[valid].softmax(-1), dim=-1)
     affinities = (unit @ unit.T) @ (groups / sizes)
+    if rule == "pairwise":
+        w = valid.to(student)
+        if len(sizes) < 3:
+            return w
+        for i, a in enumerate(rows.unique()):
+            x = affinities[rows == a][:, torch.arange(len(sizes)) != i]
+            if len(x) > 1:
+                diff = x[:, None] - x[None, :]
+                var, mean = torch.var_mean(diff, dim=-1, unbiased=False)
+                c = mean / (mean.square() + var).sqrt().clamp_min(1e-12)
+                w[a, valid[a]] += .5 * c.sum(1) / (len(x) - 1)
+        return w
     others = affinities * (1 - groups)
     score = others.sum(1) / (len(sizes) - 1)
 
@@ -62,7 +74,7 @@ class PGTests(unittest.TestCase):
         self.y = torch.tensor([[1, 2, -100, 3, 4], [-100]*5, [3, 4, -100, -100, -100], [1, 2, 3, -100, -100]])
 
     def test_rules_match_dense_gram_and_preserve_row_mass(self):
-        for rule in ("uniform", "mean", "doc", "center", "tangent"):
+        for rule in ("uniform", "mean", "doc", "center", "tangent", "pairwise"):
             for chunk in (1, 3, 128):
                 w = pg.probability_weights(self.z, self.t, self.y, rule=rule, chunk_size=chunk)
                 torch.testing.assert_close(w, dense_weights(self.z, self.t, self.y, rule))
@@ -89,6 +101,32 @@ class PGTests(unittest.TestCase):
                     torch.testing.assert_close(grad[0], torch.autograd.grad(expected * 8, self.z)[0])
                     self.assertIsNone(grad[1])
                     self.assertEqual(stats[:2].tolist(), [9, 3])
+
+    def test_pairwise_token_amid_and_gradient(self):
+        w = dense_weights(self.z, self.t, self.y, "pairwise")
+        self.assertTrue(((w[self.y != -100] >= .5) & (w[self.y != -100] <= 1.5)).all())
+        self.assertGreater(w[self.y != -100].std().item(), 0.)
+        p, q = self.t.detach().softmax(-1), (self.z / 2).softmax(-1)
+        r = F.normalize((.5 * p**3 + .5 * q**3)**(1/3), p=1, dim=-1)
+        expected = (w * (p * (p.log() - r.log())).sum(-1)).sum() / self.y.ne(-100).sum()
+        actual, _ = pg.pg_loss(self.z, self.t, self.y, rule="pairwise", reduction="token",
+                               student_temp=2., amid_alpha=-5., amid_lam=.5, chunk_size=2)
+        torch.testing.assert_close(actual, expected)
+        dz, dt = torch.autograd.grad(actual, (self.z, self.t), allow_unused=True)
+        torch.testing.assert_close(dz, torch.autograd.grad(expected, self.z)[0])
+        self.assertIsNone(dt)
+
+    def test_pairwise_ties_single_token_and_too_few_peers(self):
+        y = self.y.clone()
+        y[2, 1:] = -100
+        w = pg.probability_weights(self.z, self.t, y, rule="pairwise")
+        self.assertEqual(w[2, 0].item(), 1.)
+        torch.testing.assert_close(w, dense_weights(self.z, self.t, y, "pairwise"))
+        ties = pg.probability_weights(2 * self.t, self.t, y, rule="pairwise")
+        torch.testing.assert_close(ties, y.ne(-100).double())
+        y[2] = -100
+        w = pg.probability_weights(self.z, self.t, y, rule="pairwise")
+        torch.testing.assert_close(w, y.ne(-100).double())
 
     def test_uniform_token_matches_existing_amid_kl(self):
         base = pipeline.dla.dlakd(self.z, self.t, self.y, beta=0, student_temp=2., amid_lam=.5)
@@ -192,6 +230,33 @@ class PGTests(unittest.TestCase):
                     self.assertIn(flag, cmd)
                 self.assertIn("--repo-id sonspeed/DLA-KD", upload)
                 self.assertIn(f"--path-in-repo gpt2-xl-to-base/pg/20epochs_amid_t2_{rule}_a0.5_sample", upload)
+
+
+    def test_pairwise_launcher_matches_tangent_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "scripts").symlink_to(ROOT / "scripts")
+            for name in ("torchrun", "python"):
+                stub = root / name
+                stub.write_text('#!/bin/bash\necho "$@" >> ' + name + '.log\n')
+                stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}", PG_RULES="tangent",
+                       PG_DIRECTION="residual", PG_ALPHA="0.5", PG_REDUCTION="token")
+            env.pop("PG_HF_REPO", None)
+            for launcher in ("train.sh", "train_pairwise.sh"):
+                subprocess.run(["bash", "scripts/gpt2/pg/" + launcher], cwd=root, env=env,
+                               check=True, capture_output=True)
+                env.update(PG_RULES="mean", PG_REDUCTION="sample", PG_DIRECTION="amid")
+            for name in ("torchrun", "python"):
+                a, b = (root / (name + ".log")).read_text().splitlines()
+                self.assertEqual(b, a.replace("tangent", "pairwise"))
+                self.assertIn("pairwise_a0.5_token", b)
+            with patch.dict(sys.modules, deepspeed=types.ModuleType("deepspeed")):
+                args = runpy.run_path(str(ROOT / "arguments.py"))
+            parser = args["add_dla_args"](argparse.ArgumentParser())
+            cmd = (root / "torchrun.log").read_text().splitlines()[1]
+            parsed, _ = parser.parse_known_args(cmd.split())
+            self.assertEqual((parsed.pg_rule, parsed.pg_reduction), ("pairwise", "token"))
 
 
 if __name__ == "__main__":

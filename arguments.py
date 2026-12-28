@@ -278,7 +278,7 @@ def add_dla_args(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("dla", "DLA-KD configurations (standalone or with AMiD)")
     group.add_argument("--dla-objective", choices=["gmd", "legacy", "pg"], default="gmd",
                        help="GMD, legacy FKL + beta_geo * MMD, or Probability Gradient weighted FKL")
-    group.add_argument("--pg-rule", choices=["tangent", "mean", "doc", "center", "uniform"], default="tangent",
+    group.add_argument("--pg-rule", choices=["tangent", "mean", "doc", "center", "uniform", "pairwise"], default="tangent",
                        help="PG alignment rule computed within each local microbatch")
     group.add_argument("--pg-alpha", type=float, default=0.5, help="PG weight strength in [0, 0.5]")
     group.add_argument("--pg-reduction", choices=["sample", "token"], default="sample",

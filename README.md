@@ -168,6 +168,9 @@ bash scripts/gpt2/pg/train.sh
 # Matched controls, one training run per rule
 PG_RULES="uniform mean doc center" bash scripts/gpt2/pg/train.sh
 
+# Pairwise Consensus with the same token mean as pg_tangent_token (A)
+bash scripts/gpt2/pg/train_pairwise.sh
+
 # Optional baseline with equal weight per token, matching the old KL reduction
 PG_RULES=uniform PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
 ```
@@ -190,8 +193,18 @@ reference sets. The reference excludes the current sample in every alignment rul
 | doc | Dot product with the average of the other sample means |
 | center | Subtract the within-sample mean from the doc score |
 | tangent | Project the doc reference perpendicular to the current sample mean before the dot product |
+| pairwise | Average the relative alignment of each token against its within-sample peers |
 
-Divide scores by their RMS over valid tokens plus a small epsilon, take tanh,
+For `pairwise`, let `X[i,b]` be the dot product of token i's unit direction
+and the mean direction in another nonempty sample b. For each pair i, j in
+the same sample, set `D = X[i,:] - X[j,:]` and compute
+`C[i,j] = mean(D) / max(sqrt(mean(D²)), 1e-12)` over the other samples.
+Use `1 + PG_ALPHA * mean(C[i,j] for j != i)` directly. Antisymmetry keeps
+each sample's mean weight at one. Single-token samples and batches with
+fewer than two other nonempty samples use unit weights. The dedicated
+launcher uses alpha 0.5 and averages over all supervised tokens.
+
+For the other rules, divide scores by their RMS over valid tokens plus a small epsilon, take tanh,
 then subtract the within-sample average of the transformed scores. Multiply
 by `PG_ALPHA` (0 to 0.5) and add one. These detached weights average one per
 sample. With fewer than two nonempty samples, all valid tokens get weight one.

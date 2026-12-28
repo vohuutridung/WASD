@@ -8,6 +8,24 @@ import torch.nn.functional as F
 from .dlakd import dlakd
 
 
+def _pairwise_weights(scores, alpha, chunk_size):
+    """Compare tokens in one sample using [valid positions, other samples] affinities."""
+    n = scores.size(0)
+    weights = scores.new_ones(n)
+    if n < 2 or scores.size(1) < 2:
+        return weights
+
+    # E[D²] = E[D]² + Var(D). Zero differences (including the diagonal)
+    # contribute zero. Antisymmetry preserves the sum of weights without tanh.
+    for start in range(0, n, chunk_size):
+        block = scores[start:start + chunk_size]
+        diff = block[:, None, :] - scores[None, :, :]
+        rms = diff.square().mean(dim=-1).sqrt().clamp_min_(1e-12)
+        consensus = diff.mean(dim=-1) / rms
+        weights[start:start + chunk_size] += alpha * consensus.sum(dim=1) / (n - 1)
+    return weights
+
+
 @torch.no_grad()
 def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha=0.5,
                         chunk_size=128, student_temp=2.0):
@@ -16,10 +34,11 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
     Use q=softmax(student/T), p=softmax(teacher) before AMiD. Each row is
     one sample in the local microbatch. Two passes avoid storing N x V residuals
     or an N x N Gram matrix. Scratch space is O((batch + chunk_size) * V + N).
+    Pairwise adds O(chunk_size * longest_sample * batch) for within-row comparisons.
     """
     if labels.ndim != 2 or logits.shape[:-1] != labels.shape or logits.shape != teacher_logits.shape:
         raise ValueError("PG needs aligned [batch, length, vocab] logits and [batch, length] labels")
-    if rule not in ("uniform", "mean", "doc", "center", "tangent"):
+    if rule not in ("uniform", "mean", "doc", "center", "tangent", "pairwise"):
         raise ValueError(f"Unknown PG rule: {rule}")
     if not 0 <= alpha <= 0.5 or chunk_size <= 0:
         raise ValueError("PG requires alpha in [0, 0.5] and positive chunk_size")
@@ -35,7 +54,7 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
 
     counts = valid.sum(1).tolist()
     active = [a for a, n in enumerate(counts) if n]
-    if len(active) < 2:
+    if len(active) < 2 or (rule == "pairwise" and len(active) < 3):
         return weights
     rows = valid.flatten().nonzero(as_tuple=True)[0].split(counts)
     student = logits.flatten(0, 1)
@@ -55,6 +74,18 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
                 sums[i].add_(units(idx).sum(0))
             if rule != "mean":
                 sums[i].div_(counts[a])
+
+        if rule == "pairwise":
+            for i, a in enumerate(active):
+                if counts[a] < 2:
+                    continue
+                # Exclude the current sample after projection to avoid copying V-wide means.
+                affinities = torch.cat([units(idx) @ sums.T for idx in rows[a].split(chunk_size)])
+                peers = torch.cat((affinities[:, :i], affinities[:, i + 1:]), dim=1)
+                w = _pairwise_weights(peers, alpha, chunk_size)
+                weights.view(-1).index_copy_(0, rows[a], w)
+            return weights
+
         total = sums.sum(0)
         scores = []
         for i, a in enumerate(active):
