@@ -13,9 +13,10 @@ import modal
 APP_NAME = "dlakd"
 PYTHON_VERSION = "3.11"
 
-GPU = "A100-80GB"
-CPU = 8
-RAM_GB = 32
+# GPU = "A100-80GB"
+GPU = "L40S"
+CPU = 4
+RAM_GB = 16
 TIMEOUT_HOURS = 24
 MAX_RETRIES = 10
 RESUME_SAVE_INTERVAL = 50  # optimizer steps (independent of HF/eval interval)

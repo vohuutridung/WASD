@@ -7,7 +7,7 @@ export HF_TOKEN
 if [[ -n "${DLAKD_MODAL_SETUP_MARKER:-}" && -f "$DLAKD_MODAL_SETUP_MARKER" ]]; then
     echo "Reusing setup from Modal Volume"
 else
-    bash scripts/gpt2/dlakd/setup_0.3B.sh
+    bash scripts/gpt2/dlakd/setup.sh
     if [[ -n "${DLAKD_MODAL_SETUP_MARKER:-}" ]]; then
         python3 modal_commit.py
         touch "$DLAKD_MODAL_SETUP_MARKER"
