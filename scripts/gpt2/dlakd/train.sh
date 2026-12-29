@@ -68,10 +68,10 @@ set -e
 #   --hf-repo-id vohuutridung/DLA-KD \
 #   --hf-folder gpt2-xl-to-base/v9_20epochs_gmd_amid_fixed_m16_s0375
 
-# v10 (modal)
+# v10
 bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
-  ./ 2012 1 32 0.0001 v10 \
-  --gradient-accumulation-steps 1 \
+  ./ 2012 1 16 0.0001 v10 \
+  --gradient-accumulation-steps 2 \
   --epochs 20 \
   --gmd-bandwidth fixed \
   --gmd-num-samples 16 \
