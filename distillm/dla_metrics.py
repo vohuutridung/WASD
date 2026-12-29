@@ -76,9 +76,12 @@ class GMDWindow:
         self.sums = [0.0] * 10
         self.sigmas = []
         self.sigma_fallbacks = 0
+        self.weight_sums = None
 
-    def add(self, stats, sigma, sigma_fallbacks=0):
+    def add(self, stats, sigma, sigma_fallbacks=0, weight_stats=None):
         self.micro_batches += 1
+        if weight_stats is not None:
+            self.weight_sums = [a + b for a, b in zip(self.weight_sums or [0.0] * 7, weight_stats)]
         self.sums = [a + b for a, b in zip(self.sums, stats)]
         # Fixed scalar applies to all rank-reduced contexts. Adaptive lists
         # are local and pooled across ranks once at the logging boundary.
@@ -127,4 +130,17 @@ class GMDWindow:
             "gmd_sigma_fallback_count": self.sigma_fallbacks,
             "gmd_sigma_fallback_fraction": mean(self.sigma_fallbacks),
         }
+        if self.weight_sums is not None:
+            # Detached omega of the KL weight 1 + gamma * omega, over contexts with finite KL.
+            count, w, w_sq, kl, kl_sq, w_kl, high = self.weight_sums
+            w_var = count * w_sq - w * w
+            kl_var = count * kl_sq - kl * kl
+            defined = count > 1 and w_var > 0 and kl_var > 0
+            metrics.update(
+                gmd_omega_mean=w / count if count else None,
+                gmd_omega_std=math.sqrt(max(0.0, w_var)) / count if count else None,
+                gmd_omega_high_fraction=high / count if count else None,
+                gmd_omega_kl_corr=max(-1.0, min(1.0, (count * w_kl - w * kl) / math.sqrt(w_var) / math.sqrt(kl_var)))
+                    if defined else None,
+            )
         return {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in metrics.items()}

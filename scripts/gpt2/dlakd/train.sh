@@ -76,21 +76,49 @@ set -e
 #     --hf-folder "gpt2-xl-to-base/v8_20epochs_gmd_amid_fixed_m16_s025_${TAG}"
 # done
 
-# v10: v6 (adaptive bandwidth, scale 0.5) with the fine error up-weighted instead of
-# removed: KL(p||r) + c * E_z KL(rho_p||rho_r). One training per value of c, in order.
-# Tune with e.g.  GMD_FINE_WEIGHTS="0.5 1.0 2.0" bash scripts/gpt2/dlakd/train.sh
-for GMD_FINE_WEIGHT in ${GMD_FINE_WEIGHTS:-1.0}; do
+# # v10: v6 (adaptive bandwidth, scale 0.5) with the fine error up-weighted instead of
+# # removed: KL(p||r) + c * E_z KL(rho_p||rho_r). One training per value of c, in order.
+# # Tune with e.g.  GMD_FINE_WEIGHTS="0.5 1.0 2.0" bash scripts/gpt2/dlakd/train.sh
+# for GMD_FINE_WEIGHT in ${GMD_FINE_WEIGHTS:-1.0}; do
+#   bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
+#     ./ 2012 1 16 0.0001 "v10_fine${GMD_FINE_WEIGHT}" \
+#     --gradient-accumulation-steps 2 \
+#     --epochs 20 \
+#     --gmd-estimator chain \
+#     --gmd-fine-weight "$GMD_FINE_WEIGHT" \
+#     --gmd-bandwidth adaptive \
+#     --gmd-num-samples 16 \
+#     --gmd-sigma-scale 0.5 \
+#     --gmd-context-chunk-size 8 \
+#     --gmd-vocab-chunk-size 0 \
+#     --hf-repo-id sonspeed/DLA-KD \
+#     --hf-folder "gpt2-xl-to-base/v10_20epochs_gmd_fine${GMD_FINE_WEIGHT}_adaptive_m16_s05"
+# done
+
+# v11: the plain-KL run (s=0, fixed bandwidth) with a weight per token position:
+# (1 + gamma * omega) * KL(p||r). omega = geo is the teacher's rejection probability of
+# the token, smoothed over the DLA geometry. The controls are token (the same without
+# geometry) and kl (size of the KL only). gamma = 0 is the plain KL.
+# One training per mode, in order. Run the controls with e.g.
+#   KL_WEIGHTS="token kl" bash scripts/gpt2/dlakd/train.sh
+KL_WEIGHT_GAMMA=${KL_WEIGHT_GAMMA:-2.0}
+for KL_WEIGHT in ${KL_WEIGHTS:-geo}; do
+  TAG="${KL_WEIGHT}_gamma${KL_WEIGHT_GAMMA}"
   bash scripts/gpt2/dlakd/train_0.1B_1.5B.sh \
-    ./ 2012 1 16 0.0001 "v10_fine${GMD_FINE_WEIGHT}" \
+    ./ 2012 1 16 0.0001 "v11_wkl_${TAG}" \
     --gradient-accumulation-steps 2 \
     --epochs 20 \
     --gmd-estimator chain \
-    --gmd-fine-weight "$GMD_FINE_WEIGHT" \
-    --gmd-bandwidth adaptive \
-    --gmd-num-samples 16 \
-    --gmd-sigma-scale 0.5 \
+    --gmd-interp 0 \
+    --gmd-kl-weight "$KL_WEIGHT" \
+    --gmd-kl-weight-gamma "$KL_WEIGHT_GAMMA" \
+    --gmd-kl-weight-scale 0.5 \
+    --gmd-kl-weight-samples 16 \
+    --gmd-bandwidth fixed \
+    --gmd-num-samples 8 \
+    --gmd-sigma-scale 0.25 \
     --gmd-context-chunk-size 8 \
     --gmd-vocab-chunk-size 0 \
     --hf-repo-id sonspeed/DLA-KD \
-    --hf-folder "gpt2-xl-to-base/v10_20epochs_gmd_fine${GMD_FINE_WEIGHT}_adaptive_m16_s05"
+    --hf-folder "gpt2-xl-to-base/v11_20epochs_wkl_${TAG}_s05_m16"
 done

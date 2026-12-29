@@ -8,6 +8,7 @@ with no teacher or kernel graph.
 """
 import math
 from contextlib import contextmanager
+from typing import NamedTuple, Optional
 
 import torch
 import torch.distributed as dist
@@ -99,12 +100,20 @@ class GMDState:
         self.source = "fixed" if sigma is not None else "pending"
         self.seed = seed
         self.generator = None
+        self.weight_generator = None
 
     def rng(self, device):
         if self.generator is None:
             self.generator = torch.Generator(device=device)
             self.generator.manual_seed(self.seed)
         return self.generator
+
+    def weight_rng(self, device):
+        """Separate stream, so KL weighting never changes the GMD samples."""
+        if self.weight_generator is None:
+            self.weight_generator = torch.Generator(device=device)
+            self.weight_generator.manual_seed(self.seed + 15485863)
+        return self.weight_generator
 
     def resolve(self, teacher_logits, labels, features, eps):
         """Calibrate global fixed/fallback sigma once across all ranks."""
@@ -266,11 +275,73 @@ def _mix_directions(estimates):
     return grad, stats
 
 
+KL_WEIGHTS = ("none", "geo", "token", "kl")
+
+
+class KLWeight(NamedTuple):
+    """Per-position weight 1 + gamma * omega on the discrete KL, omega in [0, 1].
+
+    With y the token at the supervised position, p the teacher and q the
+    student at temperature 1 (the distribution on-policy tokens are drawn from):
+      geo:   E_z[1 - min(1, P(z)/Q(z))], z = phi(y) + sigma_w * noise, where P
+             and Q are the Gaussian mixtures of p and q over the teacher DLA
+             signatures. This is the speculative-sampling rejection
+             probability, smoothed so that tokens near y also count.
+      token: 1 - min(1, p(y)/q(y)), the same without geometry (control).
+      kl:    1 - exp(-KL(p||r)), the size of the KL only (control).
+    omega is treated as a constant: no gradient flows through the weight.
+    sigma_ratio is sigma_w divided by the GMD bandwidth of the context.
+    """
+    mode: str
+    gamma: float
+    sigma_ratio: float = 2.0
+    num_samples: int = 16
+    generator: Optional[torch.Generator] = None
+    noise: Optional[torch.Tensor] = None  # fixed [N,M,R], for reproducible comparisons
+
+
+def check_kl_weight(mode, gamma, sigma_ratio, num_samples, interp, reverse_weight, fine_weight):
+    if mode not in KL_WEIGHTS:
+        raise ValueError(f"gmd_kl_weight must be one of {KL_WEIGHTS}")
+    if mode == "none":
+        return
+    if not math.isfinite(gamma) or gamma < 0:
+        raise ValueError("gmd_kl_weight_gamma must be finite and nonnegative")
+    if not math.isfinite(sigma_ratio) or sigma_ratio <= 0 or num_samples <= 0:
+        raise ValueError("gmd_kl_weight needs a positive bandwidth scale and sample count")
+    if interp != 0.0 or reverse_weight or fine_weight:
+        raise ValueError("gmd_kl_weight weights the plain KL: it needs gmd_interp=0, "
+                         "gmd_reverse_weight=0 and gmd_fine_weight=0")
+
+
+def _log_ratio_to_rejection(log_ratio):
+    # 1 - min(1, exp(log_ratio)); expm1 stays accurate for ratios near one.
+    return -torch.expm1(log_ratio.clamp(max=0.0))
+
+
+def _smoothed_rejection(log_p, log_q, targets, noise, a, weight, phi, vocab_chunk, sigma):
+    """E_z[1 - min(1, P(z)/Q(z))] around the target tokens, exact in the vocabulary."""
+    vocab, num_samples = weight.shape[0], noise.shape[1]
+    indices = targets.unsqueeze(-1).expand(-1, num_samples)
+    anchors = _selected_projection(a, weight, indices)
+    log_P = log_Q = None
+    for start in range(0, vocab, vocab_chunk):
+        end = min(vocab, start + vocab_chunk)
+        block = phi if phi is not None else _project(a, weight[start:end])
+        kernel = _log_kernel(block, anchors, noise, indices, start, sigma)
+        lp = torch.logsumexp(log_p[:, None, start:end] + kernel, -1)
+        lq = torch.logsumexp(log_q[:, None, start:end] + kernel, -1)
+        log_P = lp if log_P is None else torch.logaddexp(log_P, lp)
+        log_Q = lq if log_Q is None else torch.logaddexp(log_Q, lq)
+    return _log_ratio_to_rejection(log_P - log_Q).mean(-1)
+
+
 class _GMDLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, teacher_logits, mask, features, sigma, num_samples,
                 context_chunk, vocab_chunk, eps, temperature, alpha, lam, estimator,
-                generator, fixed_samples, adaptive_scale, interp, reverse_weight):
+                generator, fixed_samples, adaptive_scale, interp, reverse_weight,
+                labels, kl_weight):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n, vocab = positions.numel(), logits.shape[-1]
@@ -282,6 +353,8 @@ class _GMDLoss(torch.autograd.Function):
         stats[0] = n
         bandwidths = torch.empty(n, device=logits.device, dtype=dtype)
         bandwidth_fallbacks = torch.zeros((), device=logits.device, dtype=dtype)
+        # Over contexts with finite KL: [count, omega, omega^2, KL, KL^2, omega*KL, omega > 1/2]
+        weight_stats = torch.zeros(7, device=logits.device, dtype=dtype)
         with _full_precision(logits.device):
             if n:
                 weight = features.unembedding.detach().to(dtype)
@@ -304,6 +377,24 @@ class _GMDLoss(torch.autograd.Function):
                 bandwidths[start:end] = chunk_sigma
                 # The full vocabulary path projects once, shared by both directions.
                 phi = _project(a, weight) if vocab_chunk >= vocab else None
+                omega = None
+                if kl_weight is not None and kl_weight.mode != "kl":
+                    targets = labels.reshape(-1)[idx]
+                    # The student that generates tokens, i.e. without the loss temperature.
+                    log_student = F.log_softmax(flat_logits.index_select(0, idx).to(dtype), -1)
+                    if kl_weight.mode == "token":
+                        at = targets.unsqueeze(-1)
+                        omega = _log_ratio_to_rejection((log_p.gather(-1, at) - log_student.gather(-1, at)).squeeze(-1))
+                    else:
+                        if kl_weight.noise is None:
+                            weight_noise = torch.randn(end - start, kl_weight.num_samples, a.shape[1], device=logits.device,
+                                                       dtype=dtype, generator=kl_weight.generator)
+                        else:
+                            weight_noise = kl_weight.noise[start:end].to(dtype)
+                        omega = _smoothed_rejection(log_p, log_student, targets, weight_noise, a, weight, phi,
+                                                    vocab_chunk, chunk_sigma * kl_weight.sigma_ratio)
+                        del weight_noise
+                    del log_student
                 estimates = []
                 for reverse, direction_weight in ((False, 1.0 - reverse_weight), (True, reverse_weight)):
                     if not direction_weight:
@@ -335,6 +426,21 @@ class _GMDLoss(torch.autograd.Function):
                     kernel = None
                     del blocks, anchors, indices, noise
                 grad, moments = _mix_directions(estimates)
+                if kl_weight is not None:
+                    kl = moments[2]
+                    if kl_weight.mode == "kl":
+                        omega = -torch.expm1(-kl.clamp_min(0.0))
+                    position_weight = 1.0 + kl_weight.gamma * omega
+                    grad = grad * position_weight[:, None]
+                    # Only the objective and its variance are weighted; the
+                    # logged KL and GMD terms stay comparable with other runs.
+                    moments = moments.clone()
+                    moments[0] *= position_weight
+                    moments[4] *= position_weight.square()
+                    finite = torch.isfinite(kl)
+                    w, k = omega[finite], kl[finite]
+                    weight_stats += torch.stack((finite.sum().to(dtype), w.sum(), w.square().sum(), k.sum(),
+                                                 k.square().sum(), (w * k).sum(), (w > 0.5).sum().to(dtype)))
                 if lam:
                     grad = _assistant_pullback(grad, log_q.exp(), q_share)
                 grad = grad / temperature
@@ -344,19 +450,19 @@ class _GMDLoss(torch.autograd.Function):
                 del a, log_p, log_q, log_r, grad, moments, estimates, q_share
         loss = stats[1] / max(n, 1)
         ctx.save_for_backward(positions, gradient)
-        ctx.mark_non_differentiable(stats, bandwidths, bandwidth_fallbacks)
-        return loss, stats, bandwidths, bandwidth_fallbacks
+        ctx.mark_non_differentiable(stats, bandwidths, bandwidth_fallbacks, weight_stats)
+        return loss, stats, bandwidths, bandwidth_fallbacks, weight_stats
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output, grad_stats, grad_bandwidths, grad_bandwidth_fallbacks):
+    def backward(ctx, grad_output, grad_stats, grad_bandwidths, grad_bandwidth_fallbacks, grad_weight_stats):
         positions, gradient = ctx.saved_tensors
         result = torch.zeros(ctx.shape, dtype=ctx.logit_dtype, device=gradient.device)
         flat = result.view(-1, ctx.shape[-1])
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(positions.numel(), start + ctx.chunk_size)
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return (result,) + (None,) * 17
+        return (result,) + (None,) * 19
 
 
 def check_fine_weight(fine_weight, interp, reverse_weight):
@@ -370,7 +476,8 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
             context_chunk=8, vocab_chunk=0, eps=1e-8, student_temp=1.0,
             amid_alpha=-5.0, amid_lam=0.0, estimator="chain", generator=None,
             return_stats=False, fixed_samples=None, adaptive_scale=None,
-            return_bandwidth_stats=False, interp=1.0, reverse_weight=0.0, fine_weight=0.0):
+            return_bandwidth_stats=False, interp=1.0, reverse_weight=0.0, fine_weight=0.0,
+            kl_weight=None, return_weight_stats=False):
     """Mean GMD with full vocabulary Monte Carlo samples from the fixed teacher geometry.
 
     interp in [0, 1] selects (1-interp) * KL(p||r) + interp * GMD: 1 is GMD
@@ -382,6 +489,11 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
     i.e. coarse + (1+c) * fine in the chain rule KL(p||r) = KL(P||Q) + fine.
     It lies in [KL, (1+c) * KL] and is zero only at p = r. It is forward only
     and cannot be combined with interp; 0 (default) leaves the loss unchanged.
+
+    kl_weight, a KLWeight, trains on mean((1 + gamma * omega) * KL(p||r)) with a
+    detached per-position omega in [0, 1]. It needs interp=0 and no reverse or
+    fine weight; gamma=0 is exactly the plain KL. return_weight_stats appends
+    seven sums over contexts with finite KL to the output (see GMDWindow).
 
     fixed_samples=(indices[N,M], noise[N,M,R]) is for reproducible comparisons
     (used for every selected direction).
@@ -406,6 +518,11 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
     if not math.isfinite(reverse_weight) or not 0 <= reverse_weight <= 1:
         raise ValueError("gmd_reverse_weight must be finite and in [0, 1]")
     check_fine_weight(fine_weight, interp, reverse_weight)
+    if kl_weight is not None:
+        check_kl_weight(kl_weight.mode, kl_weight.gamma, kl_weight.sigma_ratio, kl_weight.num_samples,
+                        interp, reverse_weight, fine_weight)
+        if kl_weight.mode == "none":
+            kl_weight = None
     if estimator not in {"chain", "direct"}:
         raise ValueError("GMD estimator must be chain or direct")
     n = int(labels.ne(-100).sum())
@@ -419,12 +536,19 @@ def dla_gmd(logits, teacher_logits, labels, features, *, sigma, num_samples=8,
         if (fixed_samples[0].shape != (n, num_samples) or
                 fixed_samples[1].shape != (n, num_samples, len(features.components))):
             raise ValueError("GMD fixed samples have incorrect shapes")
-    loss, stats, bandwidths, bandwidth_fallbacks = _GMDLoss.apply(
+    if kl_weight is not None and kl_weight.noise is not None and (
+            kl_weight.noise.shape != (n, kl_weight.num_samples, len(features.components))):
+        raise ValueError("KL weight noise has an incorrect shape")
+    loss, stats, bandwidths, bandwidth_fallbacks, weight_stats = _GMDLoss.apply(
         logits, teacher_logits, labels.ne(-100), features, sigma, num_samples,
         context_chunk, vocab_chunk or logits.shape[-1], eps, student_temp,
         amid_alpha, amid_lam, estimator, generator, fixed_samples, adaptive_scale,
-        -fine_weight if fine_weight else interp, reverse_weight,
+        -fine_weight if fine_weight else interp, reverse_weight, labels, kl_weight,
     )
     if return_bandwidth_stats:
-        return loss, stats, bandwidths, bandwidth_fallbacks
-    return (loss, stats) if return_stats else loss
+        result = (loss, stats, bandwidths, bandwidth_fallbacks)
+    else:
+        result = (loss, stats) if return_stats else (loss,)
+    if return_weight_stats:
+        result += (weight_stats,)
+    return result if len(result) > 1 else loss

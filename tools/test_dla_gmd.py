@@ -351,6 +351,119 @@ class GMDTests(unittest.TestCase):
         self.assertLess(value(near, 1.), value(far, 1.))       # GMD tolerates the near token
         self.assertGreater(value(near, -1.), value(far, -1.))  # the fine term does the opposite
 
+    def dense_phi(self):
+        b = self.features.normalized_chunk(0, 4, torch.double).detach()
+        centered = b - b.mean(1, keepdim=True)
+        w = self.features.unembedding.detach()
+        scale = (centered.square().sum((1, 2)) + 1e-8) * w.square().sum() / w.shape[0]
+        return (w @ centered.transpose(1, 2)) / scale.sqrt()[:, None, None]
+
+    def dense_omega(self, mode, noise, sigma, kl):
+        """Direct-distance reference for omega; sigma is a float or one value per context."""
+        log_p = self.teacher.detach()[self.mask].log_softmax(-1)
+        log_q = self.logits.detach()[self.mask].log_softmax(-1)  # temperature 1, no assistant
+        y = self.labels[self.mask]
+        if mode == "kl":
+            return 1 - torch.exp(-kl)
+        if mode == "token":
+            return 1 - (log_p - log_q).exp()[torch.arange(4), y].clamp(max=1)
+        phi = self.dense_phi()
+        sigma = torch.as_tensor(sigma, dtype=torch.double).expand(4)[:, None, None]
+        z = phi[torch.arange(4), y][:, None] + sigma*noise
+        k = -(z[:, :, None] - phi[:, None]).square().sum(-1) / (2*sigma**2)
+        ratio = ((log_p[:, None] + k).logsumexp(-1) - (log_q[:, None] + k).logsumexp(-1)).exp()
+        return 1 - ratio.clamp(max=1).mean(-1)
+
+    def test_kl_weight_dense_value_gradient_stats_and_chunks(self):
+        noise, gamma, ratio = torch.randn(4, 6, 5, dtype=torch.double), 1.7, 2.
+        log_p = self.teacher.detach()[self.mask].log_softmax(-1)
+        for mode in ("geo", "token", "kl"):
+            for lam in (0., .5):
+                for adaptive in (None, .5):
+                    log_q = (self.logits[self.mask] / 2.).log_softmax(-1)
+                    r = ((1-lam)*log_q.exp()**3 + lam*log_p.exp()**3) ** (1/3)
+                    kl = (log_p.exp() * (log_p - (r / r.sum(-1, keepdim=True)).log())).sum(-1)
+                    sigma = .3 if adaptive is None else torch.stack([torch.pdist(x).median()*.5 for x in self.dense_phi()])
+                    omega = self.dense_omega(mode, noise, sigma*ratio, kl.detach())
+                    expected = ((1 + gamma*omega) * kl).mean()  # omega carries no gradient
+                    expected_grad, = torch.autograd.grad(expected, self.logits)
+                    for chunk, vocab in ((1, 0), (3, 2), (20, 20)):
+                        with self.subTest(mode=mode, lam=lam, adaptive=adaptive, chunk=chunk, vocab=vocab):
+                            actual, stats, weights = self.loss(
+                                sigma=.3, student_temp=2., amid_lam=lam, interp=0., adaptive_scale=adaptive,
+                                context_chunk=chunk, vocab_chunk=vocab, return_stats=True, return_weight_stats=True,
+                                kl_weight=gmd.KLWeight(mode, gamma, ratio, 6, noise=noise))
+                            grad, = torch.autograd.grad(actual, self.logits)
+                            torch.testing.assert_close(actual, expected, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(grad, expected_grad, atol=2e-9, rtol=2e-8)
+                            torch.testing.assert_close(stats[1]/4, actual)
+                            torch.testing.assert_close(stats[3]/4, kl.mean())  # logged KL is unweighted
+                            torch.testing.assert_close(stats[9], (grad*4).square().sum())
+                            k = kl.detach()
+                            torch.testing.assert_close(weights, torch.stack([
+                                torch.tensor(4., dtype=torch.double), omega.sum(), omega.square().sum(), k.sum(),
+                                k.square().sum(), (omega*k).sum(), (omega > .5).double().sum()]))
+                            self.assertFalse(weights.requires_grad)
+
+    def test_kl_weight_zero_gamma_is_exactly_plain_kl(self):
+        def run(kl_weight):
+            loss, stats = gmd.dla_gmd(self.logits, self.teacher, self.labels, self.features, sigma=.3, num_samples=8,
+                                      student_temp=2., amid_lam=.5, interp=0., return_stats=True, kl_weight=kl_weight,
+                                      generator=torch.Generator().manual_seed(3))
+            return loss, stats, torch.autograd.grad(loss, self.logits)[0]
+        plain = run(None)
+        for mode in ("none", "geo", "token", "kl"):
+            weight = lambda gamma: gmd.KLWeight(mode, gamma, generator=torch.Generator().manual_seed(4))
+            with self.subTest(mode=mode):
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(plain, run(weight(0.)))))
+                if mode != "none":
+                    loss, stats, _ = run(weight(2.))
+                    self.assertGreater(loss.item(), plain[0].item())
+                    self.assertLess(loss.item(), 3*plain[0].item())
+                    # Same samples and unweighted diagnostics: only the objective and gradient change.
+                    self.assertTrue(torch.equal(stats[2:5], plain[1][2:5]))
+        state = gmd.GMDState(seed=5)
+        first = torch.rand(3, generator=state.rng(torch.device("cpu")))
+        other = gmd.GMDState(seed=5)
+        weight_draw = torch.rand(3, generator=other.weight_rng(torch.device("cpu")))
+        self.assertTrue(torch.equal(first, torch.rand(3, generator=other.rng(torch.device("cpu")))))
+        self.assertFalse(torch.equal(first, weight_draw))
+
+    def test_kl_weight_limits_and_optimum(self):
+        noise = torch.randn(4, 6, 5, dtype=torch.double)
+        def omega_sum(mode, ratio=1., sigma=.3):
+            weight = gmd.KLWeight(mode, 1., ratio, 6, noise=noise)
+            return self.loss(sigma=sigma, interp=0., kl_weight=weight, return_weight_stats=True)[1][1]
+        # A vanishing kernel sees only the token itself; a huge one sees no difference.
+        torch.testing.assert_close(omega_sum("geo", sigma=1e-5), omega_sum("token"), atol=1e-8, rtol=1e-8)
+        self.assertGreater(omega_sum("token").item(), 0.)
+        self.assertLess(omega_sum("geo", ratio=1e4).item(), 1e-3)
+        self.logits = self.teacher.detach().clone().requires_grad_()
+        for mode in ("geo", "token", "kl"):
+            loss, weights = self.loss(interp=0., kl_weight=gmd.KLWeight(mode, 2., 1., 6, noise=noise),
+                                      return_weight_stats=True)
+            torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-13, rtol=0)
+            torch.testing.assert_close(weights[1], torch.zeros_like(loss), atol=1e-12, rtol=0)
+            grad, = torch.autograd.grad(loss, self.logits)
+            torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-13, rtol=0)
+
+    def test_geo_rejection_forgives_near_tokens_and_averages_to_total_variation(self):
+        # One-dimensional signatures: tokens 0 and 1 are close, token 2 is far.
+        weight, a = torch.tensor([[0.], [.1], [4.]], dtype=torch.double), torch.ones(3, 1, 1, dtype=torch.double)
+        log_p = torch.tensor([[.85, .05, .1]], dtype=torch.double).log().expand(3, -1)
+        log_q = torch.tensor([[.05, .55, .4]], dtype=torch.double).log().expand(3, -1)
+        noise = torch.randn(3, 40000, 1, dtype=torch.double, generator=torch.Generator().manual_seed(0))
+        omega = gmd._smoothed_rejection(log_p, log_q, torch.arange(3), noise, a, weight, None, 2, .3)
+        token = 1 - (log_p - log_q).exp()[0].clamp(max=1)
+        self.assertGreater(token[1].item(), .9)   # the teacher rejects token 1 itself...
+        self.assertLess(omega[1].item(), .1)      # ...but supports its neighbour
+        self.assertAlmostEqual(omega[2].item(), token[2].item(), places=2)  # an isolated token is unchanged
+        # Averaged over tokens drawn from the student, omega is the total variation of P and Q.
+        x = torch.linspace(-3., 7., 20001, dtype=torch.double)
+        density = lambda log_w: (log_w[0].exp() * torch.exp(-.5*((x[:, None]-weight[:, 0])/.3)**2)).sum(-1) / (.3*math.sqrt(2*math.pi))
+        tv = .5 * torch.trapezoid((density(log_p) - density(log_q)).abs(), x)
+        self.assertAlmostEqual((log_q[0].exp()*omega).sum().item(), tv.item(), places=2)
+
     def test_gradcheck_with_fixed_samples(self):
         fn = lambda logits: gmd.dla_gmd(
             logits, self.teacher, self.labels, self.features, sigma=.15,
@@ -616,6 +729,25 @@ class GMDTests(unittest.TestCase):
                        {"fine_weight": 1., "reverse_weight": .5}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.loss(**kwargs)
+        for weight, kwargs in ((("geo", 2.), {}), (("geo", 2.), {"interp": .5}), (("kl", 2.), {"interp": 0., "reverse_weight": 1.}),
+                               (("size", 2.), {"interp": 0.}), (("geo", -1.), {"interp": 0.}),
+                               (("token", float("nan")), {"interp": 0.}), (("geo", 2., 0.), {"interp": 0.}),
+                               (("geo", 2., 1., 0), {"interp": 0.})):
+            with self.subTest(weight=weight, kwargs=kwargs), self.assertRaises(ValueError):
+                self.loss(kl_weight=gmd.KLWeight(*weight), **kwargs)
+        with self.assertRaises(ValueError):
+            self.loss(interp=0., kl_weight=gmd.KLWeight("geo", 1., 1., 6, noise=torch.zeros(4, 5, 5)))
+
+    def test_kl_weight_empty_batch(self):
+        f = self.features
+        empty = dla.DLAFeatures(tuple(c[:0] for c in f.components), f.final_residual[:0],
+                                f.norm_weight, f.norm_eps, f.layer_norm, f.unembedding)
+        loss, weights = gmd.dla_gmd(self.logits, self.teacher, torch.full_like(self.labels, -100), empty, sigma=.3,
+                                    interp=0., kl_weight=gmd.KLWeight("geo", 2.), return_weight_stats=True)
+        self.assertEqual(loss.item(), 0.)
+        self.assertEqual(weights.tolist(), [0.]*7)
+        loss.backward()
+        self.assertTrue((self.logits.grad == 0).all())
 
 
 if __name__ == "__main__":

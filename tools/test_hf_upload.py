@@ -177,6 +177,8 @@ class HfApi:
         flags = {
             "--gmd-estimator": "chain", "--gmd-interp": "0.5", "--gmd-reverse-weight": "1.0",
             "--gmd-fine-weight": "1.0", "--gmd-num-samples": "16",
+            "--gmd-kl-weight": "geo", "--gmd-kl-weight-gamma": "2.0", "--gmd-kl-weight-scale": "0.5",
+            "--gmd-kl-weight-samples": "16",
             "--gmd-bandwidth": "adaptive", "--gmd-sigma-scale": "0.5", "--gmd-context-chunk-size": "8",
             "--gmd-vocab-chunk-size": "0", "--gradient-accumulation-steps": "2",
             "--epochs": "1", "--total-iters": "2", "--train-num": "64",

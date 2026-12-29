@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .dlakd import dlakd
+from .dlakd import _ab_divergence, _assistant_log_probs, _assistant_pullback, dlakd
 
 
 def _pairwise_weights(scores, alpha, chunk_size):
@@ -28,10 +28,15 @@ def _pairwise_weights(scores, alpha, chunk_size):
 
 @torch.no_grad()
 def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha=0.5,
-                        chunk_size=128, student_temp=2.0):
+                        chunk_size=128, student_temp=2.0, direction="residual",
+                        amid_alpha=-5.0, amid_lam=0.0, ab=None):
     """Detached [batch, length] weights. Each nonempty row averages one over valid tokens.
 
-    Use q=softmax(student/T), p=softmax(teacher) before AMiD. Each row is
+    With q=softmax(student/T) and p=softmax(teacher), a token's direction is
+    q-p ("residual"), or the gradient of the training loss with respect to
+    student/T ("amid"). That loss is KL(p || r), or the AB divergence D(p || r)
+    with exponents ab, where r is the AMiD assistant. Both directions are
+    the same for KL with amid_lam=0. Each row is
     one sample in the local microbatch. Two passes avoid storing N x V residuals
     or an N x N Gram matrix. Scratch space is O((batch + chunk_size) * V + N).
     Pairwise adds O(chunk_size * longest_sample * batch) for within-row comparisons.
@@ -40,11 +45,15 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
         raise ValueError("PG needs aligned [batch, length, vocab] logits and [batch, length] labels")
     if rule not in ("uniform", "mean", "doc", "center", "tangent", "pairwise"):
         raise ValueError(f"Unknown PG rule: {rule}")
+    if direction not in ("residual", "amid"):
+        raise ValueError(f"Unknown PG direction: {direction}")
     if not 0 <= alpha <= 0.5 or chunk_size <= 0:
         raise ValueError("PG requires alpha in [0, 0.5] and positive chunk_size")
 
     if not math.isfinite(student_temp) or student_temp <= 0:
         raise ValueError("student_temp must be finite and positive")
+    if direction == "amid" and (not math.isfinite(amid_alpha) or not 0 <= amid_lam <= 1):
+        raise ValueError("PG direction amid requires finite AMiD alpha and lambda in [0, 1]")
 
     valid = labels.ne(-100)
     dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
@@ -60,8 +69,19 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
     student = logits.flatten(0, 1)
     teacher = teacher_logits.flatten(0, 1)
     eps = 1e-12
+    # The assistant gradient does not cancel exactly when r=p. Below this
+    # norm it is rounding error, so the token gets no direction.
+    noise = 16 * torch.finfo(dtype).eps
 
     def units(idx):
+        if direction == "amid" and (amid_lam or ab is not None):
+            log_q = (student.index_select(0, idx).to(dtype) / student_temp).log_softmax(-1)
+            log_p = teacher.index_select(0, idx).to(dtype).log_softmax(-1)
+            log_r, q_share = _assistant_log_probs(log_p, log_q, amid_alpha, amid_lam) if amid_lam else (log_q, 1.0)
+            delta = log_r.exp() - log_p.exp() if ab is None else _ab_divergence(log_p, log_r, ab)[1]
+            grad = _assistant_pullback(delta, log_q.exp(), q_share)
+            norm = torch.linalg.vector_norm(grad, dim=-1, keepdim=True)
+            return torch.where(norm > noise, grad / norm.clamp_min(noise), 0.0)
         q = (student.index_select(0, idx).to(dtype) / student_temp).softmax(-1)
         p = teacher.index_select(0, idx).to(dtype).softmax(-1)
         return F.normalize(q - p, dim=-1, eps=eps)
@@ -107,12 +127,13 @@ def probability_weights(logits, teacher_logits, labels, *, rule="tangent", alpha
 
 
 def pg_loss(logits, teacher_logits, labels, *, rule="tangent", alpha=0.5, reduction="sample",
-            chunk_size=128, student_temp=2.0, amid_alpha=-5.0, amid_lam=0.0):
-    """Weighted KL and additive diagnostics, using the existing chunked AMiD backward."""
+            chunk_size=128, student_temp=2.0, amid_alpha=-5.0, amid_lam=0.0, direction="residual", ab=None):
+    """Weighted KL (or AB divergence, with exponents ab) and additive diagnostics, using the existing chunked AMiD backward."""
     if reduction not in ("token", "sample"):
         raise ValueError("PG reduction must be token or sample")
     weights = probability_weights(logits, teacher_logits, labels, rule=rule, alpha=alpha,
-                                  chunk_size=chunk_size, student_temp=student_temp)
+                                  chunk_size=chunk_size, student_temp=student_temp,
+                                  direction=direction, amid_alpha=amid_alpha, amid_lam=amid_lam, ab=ab)
     valid = labels.ne(-100)
     counts = valid.sum(1, keepdim=True)
     tokens = counts.sum()
@@ -123,7 +144,7 @@ def pg_loss(logits, teacher_logits, labels, *, rule="tangent", alpha=0.5, reduct
         weights = weights * (tokens.to(weights) / (samples.clamp_min(1) * counts.clamp_min(1)))
     loss = dlakd(logits, teacher_logits, labels, beta=0, chunk_size=chunk_size,
                  student_temp=student_temp, amid_alpha=amid_alpha, amid_lam=amid_lam,
-                 token_weights=weights)
+                 token_weights=weights, ab=ab)
     return loss, stats
 
 

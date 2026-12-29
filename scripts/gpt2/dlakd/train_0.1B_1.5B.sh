@@ -17,7 +17,13 @@ if ! [[ "$BATCH_SIZE" =~ ^[1-9][0-9]*$ ]] || { (( $# > 6 )) && [[ "$7" != --* ]]
 fi
 
 SETTING=${DLA_SETTING:-main}
-CKPT_NAME=gpt2-base
+# DLA_STUDENT=0.3B trains GPT-2 Medium, with WASD's 0.3B settings.
+STUDENT=${DLA_STUDENT:-0.1B}
+case "$STUDENT" in
+    0.1B) CKPT_NAME=gpt2-base; EVAL_BATCH_SIZE=64 ;;
+    0.3B) CKPT_NAME=gpt2-medium; EVAL_BATCH_SIZE=32 ;;
+    *) echo "Unknown DLA_STUDENT: $STUDENT (expected 0.1B or 0.3B)" >&2; exit 2 ;;
+esac
 TEACHER_CKPT="${BASE_PATH}/results/gpt2/train/sft/gpt2-xlarge/"
 DATA_DIR="${BASE_PATH}/processed_data/dolly/full/gpt2/"
 case "$SETTING" in
@@ -94,7 +100,7 @@ case "$OBJECTIVE" in
     *) echo "Unknown DLA objective: $OBJECTIVE (expected gmd, pg or legacy)" >&2; exit 2 ;;
 esac
 if [[ -z "$SAVE_PATH" ]]; then
-    SAVE_PATH="${BASE_PATH}/results/gpt2/train/0.1B_1.5B#dlakd/${RUN_PREFIX}_${OBJECTIVE_TAG}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
+    SAVE_PATH="${BASE_PATH}/results/gpt2/train/${STUDENT}_1.5B#dlakd/${RUN_PREFIX}_${OBJECTIVE_TAG}_bs${BATCH_SIZE}_lr${LR}_${SAVE_NAME}"
 fi
 
 OPTS=(
@@ -102,7 +108,7 @@ OPTS=(
     --teacher-model-path "$TEACHER_CKPT" --teacher-ckpt-name xlarge-sft
     --teacher-model-fp16 --n-gpu "$GPUS_PER_NODE"
     --data-dir "$DATA_DIR" --num-workers 4 --dev-num 1000
-    --lr "$LR" --batch-size "$BATCH_SIZE" --eval-batch-size 64
+    --lr "$LR" --batch-size "$BATCH_SIZE" --eval-batch-size "$EVAL_BATCH_SIZE"
     --gradient-accumulation-steps 1 --warmup-iters 0 --lr-decay-style cosine
     --weight-decay 1e-2 --clip-grad 1.0 --epochs 20 --kd-ratio 1.0
     --max-length 512 --max-prompt-length 256

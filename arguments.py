@@ -50,6 +50,16 @@ def add_runtime_args(parser: argparse.ArgumentParser):
     group.add_argument('--base-path', type=str, default=None, help='Path to the project base directory.')
     group.add_argument('--load', type=str, default=None,
                        help='Path to a directory containing a model checkpoint.')
+    group.add_argument("--auto-resume", action="store_true",
+                       default=os.getenv("DLAKD_AUTO_RESUME") == "1",
+                       help="Opt in to full DeepSpeed training-state checkpoint/resume.")
+    group.add_argument("--resume-save-interval", type=int,
+                       default=os.getenv("DLAKD_RESUME_SAVE_INTERVAL", "50"),
+                       help="DeepSpeed resume checkpoint interval in optimizer steps (auto-resume only).")
+    group.add_argument('--resume-step', type=int, default=0,
+                       help='Resume training after this completed global optimizer step.')
+    group.add_argument('--resume-prev-avg-loss', type=float, default=None,
+                       help='Adaptive-threshold previous validation loss when resuming.')
     group.add_argument('--save', type=str, default=None,
                        help='Output directory to save checkpoints to.')
     group.add_argument("--log-interval", type=int, default=10)
@@ -280,6 +290,10 @@ def add_dla_args(parser: argparse.ArgumentParser):
                        help="GMD, legacy FKL + beta_geo * MMD, or Probability Gradient weighted FKL")
     group.add_argument("--pg-rule", choices=["tangent", "mean", "doc", "center", "uniform", "pairwise"], default="tangent",
                        help="PG alignment rule computed within each local microbatch")
+    group.add_argument("--pg-direction", choices=["residual", "amid"], default="residual",
+                       help="PG token direction: q-p, or the gradient of the AMiD loss at the student logits")
+    group.add_argument("--pg-ab", type=float, nargs=2, default=None, metavar=("ALPHA", "BETA"),
+                       help="replace the weighted KL by the AB divergence of ABKD/AMiD (AMiD uses 0.2 0.7)")
     group.add_argument("--pg-alpha", type=float, default=0.5, help="PG weight strength in [0, 0.5]")
     group.add_argument("--pg-reduction", choices=["sample", "token"], default="sample",
                        help="average KL over nonempty samples or over all supervised tokens")
@@ -293,6 +307,16 @@ def add_dla_args(parser: argparse.ArgumentParser):
                        help="direction in [0, 1]: 0 = KL(teacher||student) (forward), 1 = KL(student||teacher) (reverse), else a weighted sum")
     group.add_argument("--gmd-fine-weight", type=float, default=0.0,
                        help="c >= 0: if positive, train on KL(p||r) + c * posterior KL = coarse + (1+c) * fine (0 = off)")
+    group.add_argument("--gmd-kl-weight", choices=["none", "geo", "token", "kl"], default="none",
+                       help="train on (1 + gamma * omega) * KL per position (needs --gmd-interp 0). omega: geo = teacher rejection "
+                            "probability of the token smoothed over DLA geometry; controls: token = the same without geometry, "
+                            "kl = 1 - exp(-KL)")
+    group.add_argument("--gmd-kl-weight-gamma", type=float, default=2.0,
+                       help="gamma >= 0 in the KL weight 1 + gamma * omega (0 = plain KL)")
+    group.add_argument("--gmd-kl-weight-scale", type=float, default=0.5,
+                       help="bandwidth of the geo weight, as a multiple of the same median DLA distance as --gmd-sigma-scale")
+    group.add_argument("--gmd-kl-weight-samples", type=int, default=16,
+                       help="Gaussian samples per supervised position for the geo weight")
     group.add_argument("--gmd-bandwidth", choices=["fixed", "adaptive"], default="fixed",
                        help="fixed run-wide bandwidth (v5) or teacher top-token median per context (v6)")
     group.add_argument("--gmd-sigma", type=float, default=None,

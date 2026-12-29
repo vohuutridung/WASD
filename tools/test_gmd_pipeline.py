@@ -79,7 +79,7 @@ class TinyEngine:
             self.updates += 1
 
 
-def load_training_functions():
+def load_training_functions(**overrides):
     # Extract only the actual three functions (no DeepSpeed imports or main).
     # Their implementation remains sourced from finetune.py, not a duplicate.
     tree = ast.parse((ROOT / "finetune.py").read_text())
@@ -108,9 +108,11 @@ def load_training_functions():
         print_rank=lambda *args, **kwargs: None, save_rank=save_rank, evaluate=evaluate,
         SampleGenerator=lambda *args: None, ReplayBuffer=lambda args: [],
         dlakd=dla.dlakd, teacher_forward_with_dla=dla.teacher_forward_with_dla,
-        dla_gmd=gmd.dla_gmd, check_fine_weight=gmd.check_fine_weight, GMDState=gmd.GMDState, GMDWindow=metrics.GMDWindow,
+        dla_gmd=gmd.dla_gmd, check_fine_weight=gmd.check_fine_weight,
+        check_kl_weight=gmd.check_kl_weight, KLWeight=gmd.KLWeight, GMDState=gmd.GMDState, GMDWindow=metrics.GMDWindow,
         DLAWindow=metrics.DLAWindow,
     )
+    namespace.update(overrides)
     exec(compile(source, str(ROOT / "finetune.py"), "exec"), namespace)
     return namespace["finetune"]
 
@@ -121,10 +123,13 @@ class PipelineTests(unittest.TestCase):
         torch.manual_seed(7)
         config = dict(vocab_size=23, n_positions=16, n_head=2, bos_token_id=0, eos_token_id=1)
         trainer = load_training_functions()
-        for accumulation, bandwidth, interp, reverse, fine in (
-                (1, "fixed", 1., 0., 0.), (2, "fixed", .5, 0., 0.), (1, "adaptive", 1., 0., 0.), (2, "adaptive", .5, 0., 0.),
-                (1, "adaptive", 0., 0., 0.), (2, "fixed", 1., 1., 0.), (1, "fixed", .5, .5, 0.), (2, "adaptive", 1., 0., 1.)):
-            with self.subTest(accumulation=accumulation, bandwidth=bandwidth, interp=interp, reverse=reverse, fine=fine), tempfile.TemporaryDirectory() as save:
+        for accumulation, bandwidth, interp, reverse, fine, weight in (
+                (1, "fixed", 1., 0., 0., "none"), (2, "fixed", .5, 0., 0., "none"), (1, "adaptive", 1., 0., 0., "none"),
+                (2, "adaptive", .5, 0., 0., "none"), (1, "adaptive", 0., 0., 0., "none"), (2, "fixed", 1., 1., 0., "none"),
+                (1, "fixed", .5, .5, 0., "none"), (2, "adaptive", 1., 0., 1., "none"),
+                (2, "fixed", 0., 0., 0., "geo"), (1, "adaptive", 0., 0., 0., "geo"),
+                (1, "fixed", 0., 0., 0., "token"), (2, "fixed", 0., 0., 0., "kl")):
+            with self.subTest(accumulation=accumulation, bandwidth=bandwidth, interp=interp, reverse=reverse, fine=fine, weight=weight), tempfile.TemporaryDirectory() as save:
                 teacher = GPT2LMHeadModel(GPT2Config(n_embd=16, n_layer=2, **config))
                 student = GPT2LMHeadModel(GPT2Config(n_embd=8, n_layer=1, **config))
                 optimizer = torch.optim.SGD(student.parameters(), lr=.001)
@@ -140,6 +145,7 @@ class PipelineTests(unittest.TestCase):
                     gmd_num_samples=16 if bandwidth == "adaptive" else 4,
                     gmd_context_chunk_size=2, gmd_vocab_chunk_size=0, gmd_estimator="chain",
                     gmd_interp=interp, gmd_reverse_weight=reverse, gmd_fine_weight=fine,
+                    gmd_kl_weight=weight, gmd_kl_weight_gamma=2., gmd_kl_weight_scale=.5, gmd_kl_weight_samples=4,
                     save=save, gradient_accumulation_steps=accumulation, student_temp=2.,
                     kd_ratio=1., init_threshold=0., replay_ratio="decreasing",
                     student_gen=True, capacity=10, model_type="gpt2", loss_eps=.1,
@@ -176,7 +182,15 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(r["gmd_interp"], None if fine else interp)
                     self.assertEqual(r["gmd_fine_weight"], fine)
                     self.assertEqual(r["gmd_reverse_weight"], reverse)
-                    self.assertAlmostEqual(r["gmd_loss"], r["gmd_discrete_fkl"] + (fine or -interp)*r["gmd_posterior_kl"], places=5)
+                    self.assertEqual(r["gmd_kl_weight"], weight)
+                    if weight == "none":
+                        self.assertAlmostEqual(r["gmd_loss"], r["gmd_discrete_fkl"] + (fine or -interp)*r["gmd_posterior_kl"], places=5)
+                        self.assertNotIn("gmd_omega_mean", r)
+                    else:
+                        self.assertGreater(r["gmd_omega_mean"], 0.)
+                        self.assertGreater(r["gmd_loss"], r["gmd_discrete_fkl"])
+                        self.assertLess(r["gmd_loss"], 3*r["gmd_discrete_fkl"])
+                        self.assertTrue(-1. <= r["gmd_omega_kl_corr"] <= 1.)
                     self.assertAlmostEqual(r["gmd_geometry_ratio"], r["gmd_posterior_kl"]/r["gmd_discrete_fkl"])
                 self.assertTrue((Path(save) / "2" / "config.json").exists())
                 checkpoints = [json.loads(x) for x in (Path(save) / "checkpoint_metrics.jsonl").read_text().splitlines()]

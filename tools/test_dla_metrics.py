@@ -100,6 +100,29 @@ class GMDWindowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             window.summary()
 
+    def test_kl_weight_diagnostics_pool_over_micro_batches(self):
+        omega, kl = [0., .2, .6, 1.], [.1, .5, .4, 2.]
+        def sums(w, k):
+            return [len(w), sum(w), sum(x*x for x in w), sum(k), sum(x*x for x in k),
+                    sum(x*y for x, y in zip(w, k)), sum(x > .5 for x in w)]
+        window = metrics.GMDWindow(8)
+        window.add([1.] + [0.]*9, .1, 0, sums(omega[:1], kl[:1]))
+        window.add([3.] + [0.]*9, .1, 0, sums(omega[1:], kl[1:]))
+        out = window.summary()
+        mean = lambda x: sum(x)/len(x)
+        cov = lambda x, y: mean([(a-mean(x))*(b-mean(y)) for a, b in zip(x, y)])
+        self.assertAlmostEqual(out["gmd_omega_mean"], .45)
+        self.assertAlmostEqual(out["gmd_omega_std"], math.sqrt(cov(omega, omega)))
+        self.assertAlmostEqual(out["gmd_omega_high_fraction"], .5)
+        self.assertAlmostEqual(out["gmd_omega_kl_corr"], cov(omega, kl)/math.sqrt(cov(omega, omega)*cov(kl, kl)))
+        # Without weighting nothing is added; undefined values are null.
+        plain, empty = metrics.GMDWindow(8), metrics.GMDWindow(8)
+        plain.add([1.] + [0.]*9, .1)
+        self.assertNotIn("gmd_omega_mean", plain.summary())
+        empty.add([0.]*10, .1, 0, [0.]*7)
+        self.assertIsNone(empty.summary()["gmd_omega_mean"])
+        self.assertIsNone(empty.summary()["gmd_omega_kl_corr"])
+
     def test_empty_and_support_mismatch_are_json_safe(self):
         window = metrics.GMDWindow(1)
         window.add([0.] * 10, .01)

@@ -173,6 +173,16 @@ bash scripts/gpt2/pg/train_pairwise.sh
 
 # Optional baseline with equal weight per token, matching the old KL reduction
 PG_RULES=uniform PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
+
+# Take token directions from the gradient of the AMiD loss (adds _amidgrad to the names)
+PG_DIRECTION=amid PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
+
+# Replace the KL by the AB divergence with AMiD's exponents (adds _ab0.2-0.7 to the names)
+PG_AB="0.2 0.7" PG_DIRECTION=amid PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
+
+# The same with the GPT-2 Medium (0.3B) student, uploaded under gpt2-xl-to-medium/pg
+hf download MiniLLM/init-gpt2-340M --local-dir results/gpt2/train/init/gpt2-medium
+PG_STUDENT=0.3B PG_AB="0.2 0.7" PG_DIRECTION=amid PG_REDUCTION=token bash scripts/gpt2/pg/train.sh
 ```
 
 The launcher reuses GPT-2 XL → base, Dolly, OpenWebText, adaptive generation,
@@ -182,7 +192,10 @@ The default GMD launcher stays unchanged. PG needs a shared vocabulary with
 identical token IDs and uses no DLA hooks or bandwidth calibration.
 
 For each supervised position, normalize `softmax(student / 2) - softmax(teacher)`
-to a unit vector before AMiD. Each row of the local microbatch is one sample.
+to a unit vector before AMiD. This is `PG_DIRECTION=residual`, the default, and is
+the gradient of KL(teacher || student). `PG_DIRECTION=amid` instead normalizes the
+gradient of KL(teacher || AMiD assistant) with respect to the student logits, which
+is the gradient used by the training loss. Each row of the local microbatch is one sample.
 Scoring excludes ignored labels and empty samples. Accumulation does not combine
 reference sets. The reference excludes the current sample in every alignment rule.
 
@@ -289,6 +302,32 @@ whose discrete KL is infinite keep pure GMD. In the logs `gmd_loss` is `L_c`,
 `gmd_posterior_kl` is the unweighted fine error, `gmd_fine_weight` is `c` and
 `gmd_interp` is null.
 
+### Weighting the KL per position
+
+`--gmd-kl-weight` (with `--gmd-interp 0`) keeps the full discrete KL and uses
+the geometry only to decide how much each supervised position counts:
+
+```
+L = mean_t (1 + gamma * omega_t) * KL(p_t||r_t),   omega_t in [0, 1], detached
+geo:   omega = E_z[1 - min(1, P(z)/Q(z))],  z = phi(y_t) + sigma_w * noise
+token: omega = 1 - min(1, p(y_t)/q(y_t))     (control: no geometry)
+kl:    omega = 1 - exp(-KL(p_t||r_t))        (control: size of the KL only)
+```
+
+`y_t` is the token of the sequence, gold or student-generated. `P` and `Q` are
+the mixtures of the teacher and of the student at temperature 1 (not the
+assistant), so `geo` is the rejection probability of speculative sampling,
+smoothed over tokens with similar DLA signatures. `sigma_w` is
+`--gmd-kl-weight-scale` times the median distance used for `--gmd-sigma-scale`.
+Every weight is at least 1, so the loss is still zero only at p=r, and
+`gamma=0` is exactly the plain KL. Weights are not normalized: a micro-batch is
+entirely gold or entirely generated, and normalizing within it would remove the
+difference between the two sources.
+
+In the logs `gmd_loss` is weighted and `gmd_discrete_fkl` is not. The mean,
+spread and share above 1/2 of `omega`, and its correlation with the KL, are
+logged as `gmd_omega_*`. The weight has its own random generator.
+
 ### Reverse direction
 
 `--gmd-reverse-weight eta` trains on
@@ -315,12 +354,16 @@ v8 (commented out in `scripts/gpt2/dlakd/train.sh`) is the v5 configuration (fix
 scale 0.25) in the reverse direction, with 16 samples instead of 8 because the
 reverse gradient was noisier in synthetic checks.
 
-The script now runs v10: the v6 configuration (adaptive bandwidth, scale 0.5,
-16 samples) with `--gmd-fine-weight`. Each listed `c` is a full sequential
-training with its own run directory and HF folder. None is tuned:
+v10 (commented out) is the v6 configuration (adaptive bandwidth, scale 0.5,
+16 samples) with `--gmd-fine-weight 1.0`.
+
+The script now runs v11: plain KL (`s=0`, fixed bandwidth) with the `geo`
+weight. Each listed mode is a full sequential training with its own run
+directory and HF folder. `gamma` is not tuned:
 
 ```bash
-GMD_FINE_WEIGHTS="1.0" bash scripts/gpt2/dlakd/train.sh
+bash scripts/gpt2/dlakd/train.sh                          # geo, gamma 2
+KL_WEIGHTS="token kl" bash scripts/gpt2/dlakd/train.sh    # controls
 ```
 
 ### Default bandwidth, memory and sampling
@@ -332,6 +375,10 @@ GMD_FINE_WEIGHTS="1.0" bash scripts/gpt2/dlakd/train.sh
 | `--gmd-interp` | 1.0 | `s` in `(1-s) * KL(p\|\|r) + s * GMD`, in [0, 1]; 1 is pure GMD, 0 is KL |
 | `--gmd-reverse-weight` | 0.0 | Direction in [0, 1]: 0 is forward `KL(P\|\|Q)`, 1 is reverse `KL(Q\|\|P)`, else a weighted sum |
 | `--gmd-fine-weight` | 0.0 | `c >= 0`; if positive, train on `KL(p\|\|r) + c * fine`; 0 is off |
+| `--gmd-kl-weight` | `none` | `geo`, `token` or `kl`: weight the plain KL per position by `1 + gamma * omega` |
+| `--gmd-kl-weight-gamma` | 2.0 | `gamma >= 0` |
+| `--gmd-kl-weight-scale` | 0.5 | Bandwidth of the `geo` weight, multiplier of the median distance |
+| `--gmd-kl-weight-samples` | 16 | Gaussian samples per position for the `geo` weight |
 | `--gmd-bandwidth` | `fixed` | `adaptive` selects a separate teacher-only bandwidth per supervised context |
 | `--gmd-sigma` | auto | Explicit fixed positive bandwidth (fixed mode only) |
 | `--gmd-sigma-scale` | 0.25 | Multiplier of the global (fixed) or local (adaptive) median distance |

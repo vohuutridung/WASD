@@ -148,6 +148,20 @@ def _assistant_pullback(grad, q, q_share):
     return grad - q * grad.sum(dim=-1, keepdim=True)
 
 
+def _ab_divergence(log_p, log_r, ab):
+    """AB divergence D(p || r) per token and its gradient w.r.t. assistant logits.
+
+    Same definition as ``ab`` with order ``pr`` in losses.amid. It tends to
+    KL(p || r) as alpha -> 1 and beta -> 0.
+    """
+    a, b = ab
+    cross = (a * log_p + b * log_r).exp()
+    p_term, r_term = ((a + b) * log_p).exp(), ((a + b) * log_r).exp()
+    loss = ((a * p_term + b * r_term) / (a + b) - cross).sum(-1) / (a * b)
+    grad = (r_term - cross) / a  # w.r.t. log r
+    return loss, grad - log_r.exp() * grad.sum(-1, keepdim=True)
+
+
 class _DLAKDLoss(torch.autograd.Function):
     """Exact first-order gradient, with chunk-local FP32 geometry intermediates.
 
@@ -163,7 +177,7 @@ class _DLAKDLoss(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, logits, teacher_logits, mask, features, beta, eps, chunk_size, temperature,
-                collect_grad_stats, amid_alpha, amid_lam, token_weights):
+                collect_grad_stats, amid_alpha, amid_lam, token_weights, ab):
         dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
         positions = mask.reshape(-1).nonzero(as_tuple=True)[0]
         n = positions.numel()
@@ -206,9 +220,13 @@ class _DLAKDLoss(torch.autograd.Function):
                     r = log_r.exp()
                 else:
                     log_r, r, q_share = log_q, q, None
-                # True KL (rather than cross entropy); 0 log(0/r) is zero.
-                terms = torch.where(p > 0, p * (log_p - log_r), 0.0)
-                delta = r - p
+                if ab is None:
+                    # True KL (rather than cross entropy); 0 log(0/r) is zero.
+                    terms = torch.where(p > 0, p * (log_p - log_r), 0.0)
+                    delta = r - p
+                else:
+                    terms, delta = _ab_divergence(log_p, log_r, ab)
+                    terms = terms[:, None]
                 grad = _assistant_pullback(delta, q, q_share) if amid_lam else delta
                 if token_weights is None:
                     fkl += terms.sum()
@@ -269,12 +287,12 @@ class _DLAKDLoss(torch.autograd.Function):
         for start in range(0, positions.numel(), ctx.chunk_size):
             end = min(start + ctx.chunk_size, positions.numel())
             flat.index_copy_(0, positions[start:end], (gradient[start:end] * grad_output).to(result.dtype))
-        return result, None, None, None, None, None, None, None, None, None, None, None
+        return result, *[None] * 12
 
 
 def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
           chunk_size=128, student_temp=1.0, return_components=False, return_grad_stats=False,
-          amid_alpha=-5.0, amid_lam=0.0, token_weights=None):
+          amid_alpha=-5.0, amid_lam=0.0, token_weights=None, ab=None):
     """Mean FKL(p,r) + beta * normalized centered DLA-MMD(p,r).
 
     r=q when amid_lam=0 (default); otherwise use the differentiable AMiD
@@ -285,7 +303,8 @@ def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
     the token count, squared gradient norms and dot product summed over tokens.
     Geo statistics are zero placeholders when beta=0 (geometry is not computed).
     With beta=0, optional detached token_weights scale each KL and its gradient
-    before the mean over supervised positions.
+    before the mean over supervised positions. ``ab=(alpha, beta)`` replaces
+    the KL by the AB divergence D(p || r), also with beta=0 only.
     """
     if logits.shape != teacher_logits.shape or logits.shape[:-1] != labels.shape:
         raise ValueError("DLA-KD requires aligned logits, labels, and a shared token vocabulary")
@@ -297,6 +316,8 @@ def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
         raise ValueError("DLA-KD requires finite AMiD alpha and lambda in [0, 1]")
     if token_weights is not None and (beta or token_weights.shape != labels.shape):
         raise ValueError("token_weights require beta=0 and one weight per label")
+    if ab is not None and (beta or not all(math.isfinite(x) and x > 0 for x in ab)):
+        raise ValueError("The AB divergence requires beta=0 and finite positive exponents")
     if beta:
         if features is None:
             raise ValueError("DLA features are required when beta > 0")
@@ -304,7 +325,7 @@ def dlakd(logits, teacher_logits, labels, features=None, *, beta=1.0, eps=1e-8,
             raise ValueError("DLA unembedding shape does not match teacher logits and hidden size")
     total, fkl, geo, stats = _DLAKDLoss.apply(
         logits, teacher_logits, labels.ne(-100), features, beta, eps, chunk_size, student_temp, return_grad_stats,
-        amid_alpha, amid_lam, token_weights
+        amid_alpha, amid_lam, token_weights, ab
     )
     if return_grad_stats:
         return total, fkl, geo, stats
