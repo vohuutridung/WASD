@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-python3 -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+python3 -m pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu128
 python3 -m pip install -r requirements.txt
 
 hf download MiniLLM/teacher-gpt2-1.5B --repo-type model --local-dir ./results/gpt2/train/sft/gpt2-xlarge
