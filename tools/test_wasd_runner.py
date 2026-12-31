@@ -1,0 +1,140 @@
+"""Offline integration tests for the medium WASD setup/train/upload runner."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class WasdRunnerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for name in (
+            "run_all_wasd.sh",
+            "scripts/gpt2/wasd/setup_0.3B.sh",
+            "scripts/gpt2/wasd/train.sh",
+            "scripts/gpt2/wasd/train_0.3B_1.5B.sh",
+            "scripts/gpt2/dlakd/setup_0.3B.sh",
+            "tools/upload_best_ckpt.py",
+            "tools/find_best_ckpt.py",
+        ):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, target)
+
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "python").symlink_to(sys.executable)
+        for name in ("python3", "hf"):
+            command = bin_dir / name
+            command.write_text('#!/bin/bash\necho "$(basename "$0") $*" >> setup.log\n')
+            command.chmod(0o755)
+        torchrun = bin_dir / "torchrun"
+        torchrun.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if os.environ.get("FAIL_TRAIN"):
+    sys.exit(42)
+assert os.environ["DLAKD_AUTO_RESUME"] == "0"
+run = Path(args[args.index("--save") + 1])
+run.mkdir(parents=True, exist_ok=True)
+Path("train_args.json").write_text(json.dumps(args))
+for step in (10, 20):
+    checkpoint = run / str(step)
+    checkpoint.mkdir()
+    (checkpoint / "config.json").touch()
+    (checkpoint / "pytorch_model.bin").touch()
+(run / "checkpoint_metrics.jsonl").write_text(
+    '{"step":10,"rougeL":30}\\n{"step":20,"rougeL":28}\\n')
+(run / "log.txt").write_text("complete training log")
+(run / "args.json").write_text("{}")
+''')
+        torchrun.chmod(0o755)
+        (self.root / "huggingface_hub.py").write_text('''
+import json, os
+class HfApi:
+    def create_repo(self, **kwargs):
+        pass
+    def upload_folder(self, **kwargs):
+        with open("upload.jsonl", "a") as file:
+            file.write(json.dumps(kwargs) + "\\n")
+        if os.environ.get("FAIL_UPLOAD"):
+            raise RuntimeError("upload failed")
+        return "mock commit"
+''')
+        self.env = dict(
+            {k: v for k, v in os.environ.items() if not k.startswith("WASD_")},
+            PATH=f"{bin_dir}:{os.environ['PATH']}",
+            PYTHONPATH=str(self.root),
+            HF_TOKEN="offline-test-token",
+            DLAKD_AUTO_RESUME="1",
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+
+    def run_pipeline(self, **env):
+        return subprocess.run(
+            ["bash", str(self.root / "run_all_wasd.sh")],
+            cwd=self.root, env=dict(self.env, **env), capture_output=True, text=True,
+        )
+
+    def test_default_recipe_and_best_checkpoint_upload(self):
+        result = self.run_pipeline()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        setup = (self.root / "setup.log").read_text()
+        self.assertIn("MiniLLM/init-gpt2-340M", setup)
+        self.assertIn("MiniLLM/openwebtext-processed", setup)
+        args = json.loads((self.root / "train_args.json").read_text())
+        expected = {
+            "--type": "adaptive-amid", "--amid-div-name": "sink",
+            "--amid-div-order": "pr", "--amid-alpha": "-5", "--amid-lam": "0.5",
+            "--wd-cost-dim": "8", "--wd-epsilon": "0.001", "--wd-max-iter": "10",
+            "--wd-lambda": "100", "--student-temp": "2",
+            "--epochs": "20", "--batch-size": "8", "--gradient-accumulation-steps": "4",
+        }
+        for key, value in expected.items():
+            self.assertEqual([args[i + 1] for i, item in enumerate(args) if item == key][-1], value)
+        self.assertIn("--lm-data-dir", args)
+        self.assertIn("--student-gen", args)
+        calls = (self.root / "upload.jsonl").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        upload = json.loads(calls[0])
+        self.assertEqual(upload["repo_id"], "vohuutridung/DLA-KD")
+        self.assertEqual(upload["path_in_repo"], "gpt2-xl-to-medium/wasd_20epochs")
+        checkpoint = self.root / upload["folder_path"]
+        self.assertEqual(checkpoint.name, "10")
+        self.assertTrue((checkpoint / "log.txt").is_file())
+        self.assertTrue((checkpoint / "args.json").is_file())
+
+    def test_skip_setup_and_batch_overrides(self):
+        result = self.run_pipeline(WASD_SKIP_SETUP="1", WASD_BATCH_SIZE="32", WASD_GRAD_ACC="1",
+                                   WASD_HF_FOLDER="medium/custom")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "setup.log").exists())
+        args = json.loads((self.root / "train_args.json").read_text())
+        self.assertEqual(args[args.index("--batch-size") + 1], "32")
+        self.assertEqual(json.loads((self.root / "upload.jsonl").read_text())["path_in_repo"], "medium/custom")
+
+    def test_failed_training_never_uploads(self):
+        result = self.run_pipeline(WASD_SKIP_SETUP="1", FAIL_TRAIN="1")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.assertFalse((self.root / "upload.jsonl").exists())
+
+    def test_failed_upload_preserves_checkpoint_and_prints_retry(self):
+        result = self.run_pipeline(WASD_SKIP_SETUP="1", FAIL_UPLOAD="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Retry without retraining", result.stderr)
+        upload = json.loads((self.root / "upload.jsonl").read_text())
+        self.assertTrue((self.root / upload["folder_path"] / "pytorch_model.bin").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

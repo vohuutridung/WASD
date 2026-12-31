@@ -133,6 +133,29 @@ bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ${BASE_PATH} ${MASTER_PORT} ${GPU_NU
   bash ./scripts/gpt2/wasd/train_0.3B_1.5B.sh ./ 2014 1
   ```
 
+  To reproduce the medium WASD baseline on a single GPU, automatically
+  upload the best validation checkpoint and training logs to Hugging Face:
+
+  ```bash
+  # Set HF_TOKEN to a token with write access before running.
+  bash run_all_wasd.sh
+  ```
+
+  This uses the same models and data as DLAKD medium and calls the original
+  WASD launcher (adaptive AMiD + Sinkhorn, with the auxiliary LM data).
+  Defaults: batch size 8, gradient accumulation 4, evaluation batch size 32,
+  20 epochs, and the original WASD hyperparameters. The effective batch
+  size is 32 on one GPU. The best checkpoint and available logs are
+  uploaded to `vohuutridung/DLA-KD/gpt2-xl-to-medium/wasd_20epochs`.
+
+  Set `WASD_SKIP_SETUP=1` if the dependencies and data are already available.
+  Set `WASD_BATCH_SIZE=32 WASD_GRAD_ACC=1` for a single-GPU batch of 32.
+  Other optional environment variables are `WASD_GPU_NUM`,
+  `WASD_EVAL_BATCH_SIZE`, `WASD_MASTER_PORT`, `WASD_RUN_NAME`,
+  `WASD_HF_REPO_ID`, and `WASD_HF_FOLDER`.
+  Use a new run name for a separate experiment. DeepSpeed auto-resume is
+  currently DLAKD-only and is not enabled for this WASD runner.
+
 On the first run, the sparse cost matrix is built from the teacher token embeddings and cached under `cost_matrix/`, and subsequent runs reuse it. One checkpoint is saved per epoch under `results/gpt2/train/<run>/<step>/`, and the validation ROUGE-L of every epoch is logged in `results/gpt2/train/<run>/log.txt`.
 
 
