@@ -1,4 +1,4 @@
-"""Offline integration tests for the medium WASD setup/train/upload runner."""
+"""Offline integration tests for the WASD setup/train/upload runner."""
 import json
 import os
 from pathlib import Path
@@ -19,9 +19,12 @@ class WasdRunnerTests(unittest.TestCase):
         self.root = Path(temp.name)
         for name in (
             "run_all_wasd.sh",
+            "scripts/gpt2/wasd/setup_0.1B.sh",
             "scripts/gpt2/wasd/setup_0.3B.sh",
             "scripts/gpt2/wasd/train.sh",
+            "scripts/gpt2/wasd/train_0.1B_1.5B.sh",
             "scripts/gpt2/wasd/train_0.3B_1.5B.sh",
+            "scripts/gpt2/dlakd/setup.sh",
             "scripts/gpt2/dlakd/setup_0.3B.sh",
             "tools/upload_best_ckpt.py",
             "tools/find_best_ckpt.py",
@@ -80,9 +83,9 @@ class HfApi:
             PYTHONDONTWRITEBYTECODE="1",
         )
 
-    def run_pipeline(self, **env):
+    def run_pipeline(self, *args, **env):
         return subprocess.run(
-            ["bash", str(self.root / "run_all_wasd.sh")],
+            ["bash", str(self.root / "run_all_wasd.sh"), *args],
             cwd=self.root, env=dict(self.env, **env), capture_output=True, text=True,
         )
 
@@ -113,6 +116,32 @@ class HfApi:
         self.assertEqual(checkpoint.name, "10")
         self.assertTrue((checkpoint / "log.txt").is_file())
         self.assertTrue((checkpoint / "args.json").is_file())
+
+    def test_base_recipe_and_separate_upload_folder(self):
+        result = self.run_pipeline("0.1B")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        setup = (self.root / "setup.log").read_text()
+        self.assertIn("MiniLLM/init-gpt2-120M", setup)
+        self.assertNotIn("MiniLLM/init-gpt2-340M", setup)
+        args = json.loads((self.root / "train_args.json").read_text())
+        expected = {
+            "--ckpt-name": "gpt2-base", "--type": "adaptive-amid",
+            "--amid-div-name": "sink", "--batch-size": "16",
+            "--gradient-accumulation-steps": "2", "--eval-batch-size": "64",
+            "--epochs": "20", "--wd-lambda": "100",
+        }
+        for key, value in expected.items():
+            self.assertEqual([args[i + 1] for i, item in enumerate(args) if item == key][-1], value)
+        upload = json.loads((self.root / "upload.jsonl").read_text())
+        self.assertEqual(upload["path_in_repo"], "gpt2-xl-to-base/wasd_20epochs")
+        self.assertIn("0.1B_1.5B#wasd", upload["folder_path"])
+        self.assertEqual(Path(upload["folder_path"]).name, "10")
+
+    def test_invalid_size_fails_before_setup_or_training(self):
+        result = self.run_pipeline("0.2B")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((self.root / "setup.log").exists())
+        self.assertFalse((self.root / "train_args.json").exists())
 
     def test_skip_setup_and_batch_overrides(self):
         result = self.run_pipeline(WASD_SKIP_SETUP="1", WASD_BATCH_SIZE="32", WASD_GRAD_ACC="1",

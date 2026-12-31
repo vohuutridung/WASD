@@ -133,20 +133,25 @@ bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ${BASE_PATH} ${MASTER_PORT} ${GPU_NU
   bash ./scripts/gpt2/wasd/train_0.3B_1.5B.sh ./ 2014 1
   ```
 
-  To reproduce the medium WASD baseline on a single GPU, automatically
+  To reproduce either WASD baseline on a single GPU and automatically
   upload the best validation checkpoint and training logs to Hugging Face:
 
   ```bash
   # Set HF_TOKEN to a token with write access before running.
-  bash run_all_wasd.sh
+  bash run_all_wasd.sh 0.1B
+  bash run_all_wasd.sh 0.3B
+  # Omitting the size retains the original 0.3B runner default.
   ```
 
-  This uses the same models and data as DLAKD medium and calls the original
+  This uses the same models and data as DLAKD and calls the original
   WASD launcher (adaptive AMiD + Sinkhorn, with the auxiliary LM data).
-  Defaults: batch size 8, gradient accumulation 4, evaluation batch size 32,
-  20 epochs, and the original WASD hyperparameters. The effective batch
-  size is 32 on one GPU. The best checkpoint and available logs are
-  uploaded to `vohuutridung/DLA-KD/gpt2-xl-to-medium/wasd_20epochs`.
+  Both run for 20 epochs with the original WASD hyperparameters and an
+  effective training batch size of 32 on one GPU.
+
+  | Student | Batch size | Grad. accumulation | Eval batch size | Folder in `vohuutridung/DLA-KD` |
+  | --- | ---: | ---: | ---: | --- |
+  | 0.1B | 16 | 2 | 64 | `gpt2-xl-to-base/wasd_20epochs` |
+  | 0.3B | 8 | 4 | 32 | `gpt2-xl-to-medium/wasd_20epochs` |
 
   Set `WASD_SKIP_SETUP=1` if the dependencies and data are already available.
   Set `WASD_BATCH_SIZE=32 WASD_GRAD_ACC=1` for a single-GPU batch of 32.
