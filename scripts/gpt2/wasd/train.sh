@@ -49,9 +49,9 @@ echo "WASD effective batch size: $((GPU_NUM * BATCH_SIZE * GRAD_ACC))"
 echo "Training output: $SAVE_PATH"
 echo "HF destination: $HF_REPO_ID/$HF_FOLDER"
 
-# Auto-resume currently supports DLAKD only. Keep the untouched legacy
-# launcher and override only the per-GPU batch/accumulation configuration.
-DLAKD_AUTO_RESUME=0 bash "scripts/gpt2/wasd/train_${MODEL_SIZE}_1.5B.sh" \
+# Auto-resume remains opt-in; Modal sets WASD_AUTO_RESUME=1. Keep the
+# untouched legacy launcher and its original loss/hyperparameters.
+DLAKD_AUTO_RESUME="${WASD_AUTO_RESUME:-0}" bash "scripts/gpt2/wasd/train_${MODEL_SIZE}_1.5B.sh" \
     ./ "$MASTER_PORT" "$GPU_NUM" "$AMID_ALPHA" "$AMID_LAM" \
     "$BATCH_SIZE" "$LR" "$RUN_NAME" \
     "--gradient-accumulation-steps $GRAD_ACC --eval-batch-size $EVAL_BATCH_SIZE"

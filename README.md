@@ -158,8 +158,8 @@ bash ./scripts/gpt2/wasd/train_0.1B_1.5B.sh ${BASE_PATH} ${MASTER_PORT} ${GPU_NU
   Other optional environment variables are `WASD_GPU_NUM`,
   `WASD_EVAL_BATCH_SIZE`, `WASD_MASTER_PORT`, `WASD_RUN_NAME`,
   `WASD_HF_REPO_ID`, and `WASD_HF_FOLDER`.
-  Use a new run name for a separate experiment. DeepSpeed auto-resume is
-  currently DLAKD-only and is not enabled for this WASD runner.
+  Use a new run name for a separate experiment. DeepSpeed auto-resume is off
+  by default for this runner; Modal enables it with `WASD_AUTO_RESUME=1`.
 
 On the first run, the sparse cost matrix is built from the teacher token embeddings and cached under `cost_matrix/`, and subsequent runs reuse it. One checkpoint is saved per epoch under `results/gpt2/train/<run>/<step>/`, and the validation ROUGE-L of every epoch is logged in `results/gpt2/train/<run>/log.txt`.
 
@@ -643,7 +643,7 @@ year={2026},
 }
 ```
 
-## Modal: persistent, resumable DLAKD training (opt-in)
+## Modal: persistent, resumable DLAKD / WASD training (opt-in)
 
 `run_modal.py` enables full DeepSpeed training-state checkpoints in a Modal
 Volume v2 (`dlakd-storage-v2`). The ordinary Vast.ai workflow is unchanged:
@@ -664,6 +664,45 @@ retrying, manually reopen it with:
 ```bash
 modal run --detach run_modal.py --run-id YOUR_RUN_ID
 ```
+
+### Reproduce WASD Table 3 on Modal
+
+The same launcher also supports the original WASD + AMiD (with LM) runner,
+with no changes to the original loss, 20 epochs, LR, seed, or evaluation
+hyperparameters. The default single L40S configuration uses batch size 8
+and accumulation 4 for either student (effective batch size 32).
+
+```bash
+# Use the same microbatch/accumulation as the previous 0.1B reproduction.
+modal run --detach run_modal.py --wasd-size 0.1B
+# Or reproduce the medium student.
+modal run --detach run_modal.py --wasd-size 0.3B
+# Optional: select another factorization and name the output folder.
+modal run --detach run_modal.py --wasd-size 0.1B --batch-size 16 --grad-accum 2 --run-name wasd_v2_20epochs
+```
+
+Only one of `--batch-size` and `--grad-accum` is necessary: the other is
+inferred to preserve effective batch size 32. Larger microbatches can
+exhaust GPU memory. For a manual retry, pass the same run ID, model size and
+(if changed) batch/accumulation and run-name arguments:
+
+```bash
+modal run --detach run_modal.py --wasd-size 0.1B --run-id YOUR_RUN_ID
+```
+
+WASD uses the same `huggingface-secret` (with `HF_TOKEN`), persistent volume,
+automatic retries, and resume cadence (50 optimizer steps by default).
+Each run uploads the best validation checkpoint to
+`vohuutridung/DLA-KD/gpt2-xl-to-base/wasd_modal_<run-id>` or
+`vohuutridung/DLA-KD/gpt2-xl-to-medium/wasd_modal_<run-id>`, so previous Vast.ai
+results are not overwritten by default. With `--run-name`, the given name
+replaces `wasd_modal_<run-id>` in both local training and HF output paths.
+Choose a unique name to avoid overwriting an existing HF experiment.
+A fresh container rebuilds the teacher-based
+sparse cost kernel rather than trusting a potentially partial cache.
+Use the original command without `--wasd-size` for DLAKD. These are separate
+recipes and must not share a run ID. As with DLAKD, validate on real CUDA and
+DeepSpeed before relying on resumability for long jobs.
 
 Do not run two live jobs with the same run ID. To try another recipe, use a
 new ID (the default). Each run has isolated `results`, `processed_data`,

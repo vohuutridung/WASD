@@ -6,6 +6,7 @@ restoring a mid-epoch checkpoint. CUDA/real DeepSpeed/Modal require a GPU test.
 from collections import deque, namedtuple
 import argparse
 import ast
+import importlib
 import json
 import os
 from pathlib import Path
@@ -131,13 +132,22 @@ class ResumeTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(resume, "dist", FakeDist).start()
         patch.object(torch.cuda, "synchronize", return_value=None).start()
+        # Exercise the real WASD Sinkhorn loss without importing the CUDA/DS
+        # dependent distillm package initializer. Use a fixed sparse kernel.
+        losses = importlib.import_module("_gmd_pipeline_test.losses")
+        patch.dict(sys.modules, {"distillm": types.SimpleNamespace(amid=losses.amid)}).start()
+        def cost_kernel(args, model, teacher, device):
+            kernel = torch.eye(23, device=device).to_sparse().coalesce()
+            return kernel, kernel
         self.trainer = load_training_functions(
             dist=FakeDist, SampleGenerator=Generator, ReplayBuffer=Replay,
-            evaluate=evaluate, **{name: getattr(resume, name) for name in (
+            evaluate=evaluate, get_sparse_cost_kernel=cost_kernel,
+            **{name: getattr(resume, name) for name in (
                 "TrainingResume", "restore_rng", "iterator_at", "gmd_snapshot", "restore_gmd",
                 "replay_snapshot", "restore_replay")})
 
-    def run_training(self, directory, crash_at=None, auto_resume=True, resume_interval=50, hf_interval=2):
+    def run_training(self, directory, crash_at=None, auto_resume=True, resume_interval=50, hf_interval=2,
+                     wasd=False):
         random.seed(111)
         np.random.seed(111)
         torch.manual_seed(111)
@@ -160,9 +170,41 @@ class ResumeTests(unittest.TestCase):
             init_threshold=.8, replay_ratio="decreasing", student_gen=True, capacity=4, model_type="gpt2",
             loss_eps=.1, total_iters=5, epochs=3, mid_log_num=-1, log_interval=3, save_interval=hf_interval, eval_interval=hf_interval,
         )
+        if wasd:
+            args.type = "adaptive-amid"
+            args.amid_div_name = "sink"
+            args.wd_cost_emb = "teacher"
+            args.wd_epsilon = .001
+            args.wd_max_iter = 10
+            args.wd_tol = 1e-6
+            args.wd_sinkhorn_chunk = 8
+            args.wd_lambda = 100
         tokenizer = types.SimpleNamespace(save_pretrained=lambda path: None)
         self.trainer(args, tokenizer, engine, optimizer, scheduler, datasets, torch.device("cpu"), teacher_model=teacher)
         return engine
+
+    def test_wasd_resume_matches_uninterrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline, interrupted = Path(tmp) / "baseline", Path(tmp) / "interrupted"
+            baseline.mkdir(); interrupted.mkdir()
+            base = self.run_training(baseline, wasd=True, resume_interval=2, hf_interval=3)
+            with self.assertRaises(InterruptedError):
+                self.run_training(interrupted, wasd=True, crash_at=3, resume_interval=2, hf_interval=3)
+            state = torch.load(interrupted / ".ds_resume/step-000000000002/rank-00000.pt", weights_only=False)
+            self.assertIsNone(state["dla_window"])
+            self.assertIsNone(state["gmd"])
+            self.assertGreater(len(state["replay"]), 0)
+            current = self.run_training(interrupted, wasd=True, resume_interval=2, hf_interval=3)
+            self.assertEqual(current.updates, 5)
+            for name, param in base.module.state_dict().items():
+                torch.testing.assert_close(param, current.module.state_dict()[name], rtol=0, atol=0, msg=name)
+            self.assertEqual(base.scheduler.state_dict(), current.scheduler.state_dict())
+            self.assertEqual((baseline / "checkpoint_metrics.jsonl").read_text(),
+                             (interrupted / "checkpoint_metrics.jsonl").read_text())
+            self.assertFalse((interrupted / "dla_metrics.jsonl").exists())
+            done = self.run_training(interrupted, wasd=True, resume_interval=2, hf_interval=3)
+            self.assertEqual(done.updates, 5)
+            self.assertEqual(done.saved_tags, [])
 
     def test_interrupted_training_matches_uninterrupted(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,8 +13,8 @@ import modal
 APP_NAME = "dlakd"
 PYTHON_VERSION = "3.11"
 
-# GPU = "A100-80GB"
-GPU = "L40S"
+GPU = "A100-80GB"
+# GPU = "L40S"
 CPU = 4
 RAM_GB = 16
 TIMEOUT_HOURS = 24
@@ -40,7 +40,8 @@ image = (
     modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python=PYTHON_VERSION)
     .entrypoint([])
     .apt_install("git", "wget", "curl")
-    .pip_install("torch==2.7.1", index_url="https://download.pytorch.org/whl/cu128")
+    .pip_install("torch==2.7.1", "torchvision==0.22.1", "torchaudio==2.7.1",
+                 index_url="https://download.pytorch.org/whl/cu128")
     .pip_install_from_requirements("requirements.txt")
 )
 
@@ -55,6 +56,45 @@ def _atomic_write(path, value):
     os.replace(tmp, path)
 
 
+def _wasd_recipe(run_id, model_size, batch_size=None, grad_accum=None, run_name=""):
+    """Select a single-GPU WASD Table 3 recipe without changing DLAKD defaults."""
+    if model_size not in ("0.1B", "0.3B"):
+        raise ValueError("--wasd-size must be 0.1B or 0.3B")
+    # Match the 0.1B reproduction run and retain the conservative 0.3B batch.
+    if batch_size is None and grad_accum is None:
+        batch_size, grad_accum = 8, 4
+    elif batch_size is None:
+        batch_size = 32 // grad_accum if grad_accum > 0 else 0
+    elif grad_accum is None:
+        grad_accum = 32 // batch_size if batch_size > 0 else 0
+    if batch_size <= 0 or grad_accum <= 0 or batch_size * grad_accum != 32:
+        raise ValueError("WASD requires batch-size * grad-accum = 32 on one GPU")
+    folder = "gpt2-xl-to-base" if model_size == "0.1B" else "gpt2-xl-to-medium"
+    name = run_name or f"wasd_modal_{run_id}"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("--run-name must contain only letters, digits, hyphens or underscores")
+    return "run_all_wasd.sh", [model_size], {
+        "WASD_AUTO_RESUME": "1",
+        "WASD_SKIP_SETUP": "0",
+        "WASD_GPU_NUM": "1",
+        "WASD_BATCH_SIZE": str(batch_size),
+        "WASD_GRAD_ACC": str(grad_accum),
+        "WASD_EVAL_BATCH_SIZE": "64" if model_size == "0.1B" else "32",
+        "WASD_MASTER_PORT": "2012" if model_size == "0.1B" else "2014",
+        "WASD_RUN_NAME": name,
+        "WASD_HF_REPO_ID": "vohuutridung/DLA-KD",
+        "WASD_HF_FOLDER": f"{folder}/{name}",
+    }
+
+
+def _recipe(run_id, wasd_size, batch_size, grad_accum, run_name=""):
+    if wasd_size:
+        return _wasd_recipe(run_id, wasd_size, batch_size, grad_accum, run_name)
+    if batch_size is not None or grad_accum is not None or run_name:
+        raise ValueError("--batch-size, --grad-accum and --run-name require --wasd-size")
+    return SCRIPT, SCRIPT_ARGS, {}
+
+
 @app.function(
     image=image,
     gpu=GPU,
@@ -66,14 +106,19 @@ def _atomic_write(path, value):
     retries=modal.Retries(initial_delay=0.0, max_retries=MAX_RETRIES),
     single_use_containers=True,
 )
-def run(run_id: str, resume_save_interval: Optional[int] = None):
+def run(run_id: str, resume_save_interval: Optional[int] = None,
+        wasd_size: str = "", batch_size: Optional[int] = None,
+        grad_accum: Optional[int] = None, run_name: str = ""):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run_id):
         raise ValueError("run-id must contain only letters, digits, hyphens or underscores")
+    script, script_args, recipe_env = _recipe(run_id, wasd_size, batch_size, grad_accum, run_name)
     root = Path(VOLUME_PATH) / "runs" / run_id
     root.mkdir(parents=True, exist_ok=True)
     metadata_path = root / "run.json"
-    config = {"repo": REPO_URL, "branch": BRANCH, "script": SCRIPT,
-              "script_args": SCRIPT_ARGS, "gpu": GPU, "python": PYTHON_VERSION}
+    config = {"repo": REPO_URL, "branch": BRANCH, "script": script,
+              "script_args": script_args, "gpu": GPU, "python": PYTHON_VERSION}
+    if recipe_env:
+        config["env"] = recipe_env
     previous = json.loads(metadata_path.read_text()) if metadata_path.exists() else None
     if resume_save_interval is not None and resume_save_interval <= 0:
         raise ValueError("resume-save-interval must be positive")
@@ -105,6 +150,10 @@ def run(run_id: str, resume_save_interval: Optional[int] = None):
         raise RuntimeError("Remote repo lacks the resume implementation; commit and push the updated branch first")
     if interval is not None and "--resume-save-interval" not in (Path(REPO_DIR) / "arguments.py").read_text():
         raise RuntimeError("Remote repo lacks the configurable resume interval; commit and push the updated branch first")
+    if wasd_size and (not (Path(REPO_DIR) / script).is_file()
+                      or "WASD_AUTO_RESUME" not in (Path(REPO_DIR) / "scripts/gpt2/wasd/train.sh").read_text()
+                      or "Reusing WASD setup from Modal Volume" not in (Path(REPO_DIR) / script).read_text()):
+        raise RuntimeError("Remote repo lacks resumable WASD support; commit and push the updated branch first")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_DIR, text=True).strip()
     if previous is None:
         _atomic_write(metadata_path, json.dumps({"config": config, "revision": revision}, indent=2))
@@ -122,10 +171,11 @@ def run(run_id: str, resume_save_interval: Optional[int] = None):
     env = dict(os.environ, DLAKD_AUTO_RESUME="1", DLAKD_REPO_REVISION=revision,
                DLAKD_MODAL_RUN_ROOT=str(root), DLAKD_MODAL_SETUP_MARKER=str(root / "setup-complete"),
                DLAKD_MODAL_VOLUME_PATH=VOLUME_PATH)
+    env.update(recipe_env)
     if interval is not None:
         env["DLAKD_RESUME_SAVE_INTERVAL"] = str(interval)
         print(f"DeepSpeed resume interval: {interval} optimizer steps", flush=True)
-    subprocess.run(["bash", SCRIPT, *SCRIPT_ARGS], cwd=REPO_DIR, env=env, check=True)
+    subprocess.run(["bash", script, *script_args], cwd=REPO_DIR, env=env, check=True)
     # Mark success only after training and the existing HF upload finish.
     volume.commit()
     _atomic_write(root / "finished", "ok\n")
@@ -133,13 +183,23 @@ def run(run_id: str, resume_save_interval: Optional[int] = None):
 
 
 @app.local_entrypoint()
-def main(run_id: str = "", resume_save_interval: Optional[int] = None):
+def main(run_id: str = "", resume_save_interval: Optional[int] = None,
+         wasd_size: str = "", batch_size: Optional[int] = None,
+         grad_accum: Optional[int] = None, run_name: str = ""):
     # Same ID is passed to every automatic retry; use --run-id to manually
     # reopen a stopped job. Omit it for a new independent experiment.
     if resume_save_interval is not None and resume_save_interval <= 0:
         raise ValueError("resume-save-interval must be positive")
     run_id = run_id or uuid4().hex[:12]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run_id):
+        raise ValueError("run-id must contain only letters, digits, hyphens or underscores")
+    # Validate locally before scheduling a paid GPU.
+    _, _, recipe_env = _recipe(run_id, wasd_size, batch_size, grad_accum, run_name)
     print("Run ID:", run_id, flush=True)
-    job = run.spawn(run_id, resume_save_interval)
+    if recipe_env:
+        print("WASD recipe:", wasd_size, "batch", recipe_env["WASD_BATCH_SIZE"],
+              "grad accum", recipe_env["WASD_GRAD_ACC"], flush=True)
+        print("HF destination:", recipe_env["WASD_HF_REPO_ID"] + "/" + recipe_env["WASD_HF_FOLDER"], flush=True)
+    job = run.spawn(run_id, resume_save_interval, wasd_size, batch_size, grad_accum, run_name)
     print("Job ID:", job.object_id, flush=True)
     job.get()

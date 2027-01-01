@@ -1,6 +1,8 @@
 """Offline integration tests for the WASD setup/train/upload runner."""
+import ast
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,6 +30,7 @@ class WasdRunnerTests(unittest.TestCase):
             "scripts/gpt2/dlakd/setup_0.3B.sh",
             "tools/upload_best_ckpt.py",
             "tools/find_best_ckpt.py",
+            "modal_commit.py",
         ):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -47,7 +50,7 @@ from pathlib import Path
 args = sys.argv[1:]
 if os.environ.get("FAIL_TRAIN"):
     sys.exit(42)
-assert os.environ["DLAKD_AUTO_RESUME"] == "0"
+assert os.environ["DLAKD_AUTO_RESUME"] == os.environ.get("WASD_AUTO_RESUME", "0")
 run = Path(args[args.index("--save") + 1])
 run.mkdir(parents=True, exist_ok=True)
 Path("train_args.json").write_text(json.dumps(args))
@@ -157,12 +160,60 @@ class HfApi:
         self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
         self.assertFalse((self.root / "upload.jsonl").exists())
 
+    def test_modal_setup_marker_and_resume_opt_in(self):
+        marker = self.root / "setup-complete"
+        options = dict(WASD_AUTO_RESUME="1", DLAKD_MODAL_SETUP_MARKER=str(marker),
+                       WASD_BATCH_SIZE="8", WASD_GRAD_ACC="4")
+        first = self.run_pipeline("0.1B", FAIL_TRAIN="1", **options)
+        self.assertEqual(first.returncode, 42, first.stderr)
+        self.assertTrue(marker.is_file())
+        setup = (self.root / "setup.log").read_text()
+        self.assertEqual(setup.count("modal_commit.py"), 2)
+        second = self.run_pipeline("0.1B", **options)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual((self.root / "setup.log").read_text(), setup)
+        self.assertIn("Reusing WASD setup from Modal Volume", second.stdout)
+        args = json.loads((self.root / "train_args.json").read_text())
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--gradient-accumulation-steps"][-1], "4")
+
     def test_failed_upload_preserves_checkpoint_and_prints_retry(self):
         result = self.run_pipeline(WASD_SKIP_SETUP="1", FAIL_UPLOAD="1")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Retry without retraining", result.stderr)
         upload = json.loads((self.root / "upload.jsonl").read_text())
         self.assertTrue((self.root / upload["folder_path"] / "pytorch_model.bin").is_file())
+
+
+class ModalRecipeTests(unittest.TestCase):
+    def test_recipe_selection(self):
+        # No Modal installation or remote GPU needed: exercise the actual
+        # local/remote recipe functions from the launcher.
+        tree = ast.parse((ROOT / "run_modal.py").read_text())
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                     and n.name in {"_recipe", "_wasd_recipe"}]
+        namespace = {"SCRIPT": "run_all.sh", "SCRIPT_ARGS": [], "re": re}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "run_modal.py", "exec"), namespace)
+        recipe = namespace["_recipe"]
+        self.assertEqual(recipe("test", "", None, None), ("run_all.sh", [], {}))
+        script, args, env = recipe("test", "0.1B", None, None)
+        self.assertEqual((script, args), ("run_all_wasd.sh", ["0.1B"]))
+        self.assertEqual((env["WASD_BATCH_SIZE"], env["WASD_GRAD_ACC"]), ("8", "4"))
+        self.assertEqual(env["WASD_AUTO_RESUME"], "1")
+        self.assertEqual(env["WASD_HF_FOLDER"], "gpt2-xl-to-base/wasd_modal_test")
+        _, _, env = recipe("two", "0.3B", 16, None)
+        self.assertEqual((env["WASD_BATCH_SIZE"], env["WASD_GRAD_ACC"]), ("16", "2"))
+        self.assertEqual(env["WASD_HF_FOLDER"], "gpt2-xl-to-medium/wasd_modal_two")
+        for size, folder in (("0.1B", "gpt2-xl-to-base"), ("0.3B", "gpt2-xl-to-medium")):
+            _, _, env = recipe("custom", size, 32, 1, "wasd_v2_20epochs")
+            self.assertEqual(env["WASD_RUN_NAME"], "wasd_v2_20epochs")
+            self.assertEqual(env["WASD_HF_FOLDER"], f"{folder}/wasd_v2_20epochs")
+        for size, name in (("0.1B", "../invalid"), ("0.3B", "has space"), ("", "custom")):
+            with self.assertRaises(ValueError):
+                recipe("bad", size, None, None, name)
+        for size, bs, ga in (("0.2B", None, None), ("0.1B", 7, 4), ("0.3B", None, 0),
+                             ("", 8, 4)):
+            with self.assertRaises(ValueError):
+                recipe("bad", size, bs, ga)
 
 
 if __name__ == "__main__":

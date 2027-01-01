@@ -424,8 +424,10 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
     resume_manager = None
     resume_batch = 0
     if auto_resume:
-        if not args.save or not getattr(args, "deepspeed", False) or not use_dlakd:
-            raise ValueError("Auto-resume requires a DeepSpeed DLAKD training run and --save")
+        use_wasd = (args.type == "adaptive-amid" and args.amid_div_name == "sink"
+                    and args.wd_cost_emb == "teacher")
+        if not args.save or not getattr(args, "deepspeed", False) or not (use_dlakd or use_wasd):
+            raise ValueError("Auto-resume requires a DeepSpeed DLAKD or teacher-cost WASD training run and --save")
         if getattr(args, "resume_step", 0):
             raise ValueError("--auto-resume and the legacy --resume-step cannot be combined")
         if args.save_interval <= 0:
@@ -435,6 +437,12 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
         print_rank(f"DeepSpeed resume checkpoint cadence: every {resume_save_interval} optimizer steps, plus HF exports and final step")
         resume_manager = TrainingResume(args)
         resume_state = resume_manager.load(model)
+        if resume_state is None:
+            # The first load rolls back any non-durable log from a prior
+            # attempt. Record the fresh run's timestamp after that rollback.
+            cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            save_rank("\n\n" + "=" * 30 + f" EXP at {cur_time} " + "=" * 30,
+                      os.path.join(args.save, "log.txt"))
 
     resume_step = int(getattr(args, "resume_step", 0) or 0)
     if resume_step < 0:
@@ -579,7 +587,7 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
 
     total_res = []
 
-    if not use_dlakd and args.amid_div_name in ['wass', 'sink']:
+    if not use_dlakd and args.amid_div_name in ['wass', 'sink'] and global_step <= args.total_iters:
         mat_K, mat_Kt = get_sparse_cost_kernel(args, model, teacher_model, device)
     else:
         mat_K, mat_Kt = None, None
@@ -793,7 +801,8 @@ def finetune(args, tokenizer: AutoTokenizer, model: deepspeed.DeepSpeedEngine, o
                     "pt_batches_consumed": pt_batches_consumed,
                     "adaptive_threshold": adaptive_threshold, "prev_avg_loss": prev_avg_loss,
                     "replay": replay_snapshot(replay_buffer), "gmd": gmd_snapshot(gmd_state),
-                    "dla_window": vars(dla_window), "last_dla_info": last_dla_info,
+                    "dla_window": vars(dla_window) if dla_window is not None else None,
+                    "last_dla_info": last_dla_info,
                     "log_totals": (total_loss, total_distil_loss, total_time),
                 })
 
@@ -940,8 +949,9 @@ def main():
                 json.dump(vars(args), f)
 
     device = torch.cuda.current_device()
-    cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    save_rank("\n\n" + "=" * 30 + f" EXP at {cur_time} " + "=" * 30, os.path.join(args.save, "log.txt"))
+    if not getattr(args, "auto_resume", False):
+        cur_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        save_rank("\n\n" + "=" * 30 + f" EXP at {cur_time} " + "=" * 30, os.path.join(args.save, "log.txt"))
 
     with open(args.deepspeed_config, "r") as f:
         ds_config = json.load(f)
