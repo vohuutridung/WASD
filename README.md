@@ -669,7 +669,7 @@ modal run --detach run_modal.py --run-id YOUR_RUN_ID
 
 The same launcher also supports the original WASD + AMiD (with LM) runner,
 with no changes to the original loss, 20 epochs, LR, seed, or evaluation
-hyperparameters. The default single L40S configuration uses batch size 8
+hyperparameters. The default single A100-80GB configuration uses batch size 8
 and accumulation 4 for either student (effective batch size 32).
 
 ```bash
@@ -679,12 +679,22 @@ modal run --detach run_modal.py --wasd-size 0.1B
 modal run --detach run_modal.py --wasd-size 0.3B
 # Optional: select another factorization and name the output folder.
 modal run --detach run_modal.py --wasd-size 0.1B --batch-size 16 --grad-accum 2 --run-name wasd_v2_20epochs
+# Choose a larger GPU and the original batch size.
+modal run --detach run_modal.py --gpu H200 --wasd-size 0.3B --batch-size 32 --grad-accum 1 --run-name wasd_v2_20epochs
 ```
+
+The optional `--gpu` flag also works for DLAKD. It defaults to `A100-80GB`
+and accepts one GPU: `A100`, `A100-40GB`, `A100-80GB`, `H100`,
+`'H100!'`, `H200`, `RTX-PRO-6000`, `B200`, `L40S`, `A10`, or `L4`.
+These GPU names do not guarantee a given recipe fits in memory. T4 lacks
+native BF16 support, while B300 and B200+ upgrades require a newer CUDA
+image; these are not accepted. See [Modal GPU documentation](https://modal.com/docs/guide/gpu)
+and [pricing](https://modal.com/pricing).
 
 Only one of `--batch-size` and `--grad-accum` is necessary: the other is
 inferred to preserve effective batch size 32. Larger microbatches can
 exhaust GPU memory. For a manual retry, pass the same run ID, model size and
-(if changed) batch/accumulation and run-name arguments:
+(if changed) GPU, batch/accumulation and run-name arguments:
 
 ```bash
 modal run --detach run_modal.py --wasd-size 0.1B --run-id YOUR_RUN_ID

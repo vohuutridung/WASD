@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Optional
+from unittest.mock import Mock
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -214,6 +217,57 @@ class ModalRecipeTests(unittest.TestCase):
                              ("", 8, 4)):
             with self.assertRaises(ValueError):
                 recipe("bad", size, bs, ga)
+
+
+class ModalGpuTests(unittest.TestCase):
+    def setUp(self):
+        # Execute the real CLI entrypoint offline; never allocate a GPU.
+        tree = ast.parse((ROOT / "run_modal.py").read_text())
+        names = {"_recipe", "_wasd_recipe", "_select_gpu", "main"}
+        nodes = []
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in {
+                    "GPU", "SUPPORTED_GPUS", "CPU", "RAM_GB", "TIMEOUT_HOURS",
+                    "VOLUME_PATH", "SCRIPT", "SCRIPT_ARGS"
+                } for target in node.targets
+            ):
+                nodes.append(node)
+            elif isinstance(node, ast.FunctionDef) and node.name in names:
+                node.decorator_list = []
+                nodes.append(node)
+        self.run = Mock()
+        self.namespace = {"run": self.run, "re": re, "Optional": Optional,
+                          "uuid4": uuid4, "volume": object(), "hf_secret": object(),
+                          "retry_config": object()}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "run_modal.py", "exec"),
+             self.namespace)
+        self.main = self.namespace["main"]
+
+    def test_default_gpu_unchanged(self):
+        self.main(run_id="default")
+        self.run.with_options.assert_not_called()
+        self.run.spawn.assert_called_once_with("default", None, "", None, None, "", "A100-80GB")
+
+    def test_gpu_override_preserves_resources_and_recipe(self):
+        self.main(run_id="custom", wasd_size="0.3B", batch_size=32, grad_accum=1,
+                  run_name="wasd_v2_20epochs", gpu="h200")
+        ns = self.namespace
+        self.run.with_options.assert_called_once_with(
+            gpu="H200", cpu=ns["CPU"], memory=ns["RAM_GB"] * 1024,
+            timeout=ns["TIMEOUT_HOURS"] * 3600, secrets=[ns["hf_secret"]],
+            volumes={ns["VOLUME_PATH"]: ns["volume"]}, retries=ns["retry_config"],
+        )
+        self.run.spawn.assert_not_called()
+        self.run.with_options.return_value.spawn.assert_called_once_with(
+            "custom", None, "0.3B", 32, 1, "wasd_v2_20epochs", "H200")
+
+    def test_reject_incompatible_or_multi_gpu_before_spawn(self):
+        for gpu in ("T4", "B300", "B200+", "H200:2", "unknown"):
+            with self.subTest(gpu=gpu), self.assertRaises(ValueError):
+                self.main(run_id="bad", gpu=gpu)
+        self.run.with_options.assert_not_called()
+        self.run.spawn.assert_not_called()
 
 
 if __name__ == "__main__":
